@@ -1,4 +1,4 @@
-const CACHE_NAME = 'spinlab-v2-cache-5';
+const CACHE_NAME = 'spinlab-v2-cache-6';
 const CACHE_PREFIX = 'spinlab-';
 const APP_ASSETS = [
   './',
@@ -48,6 +48,26 @@ self.addEventListener('fetch', event => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
+  const isAppCode =
+    req.mode === 'navigate' ||
+    url.pathname.endsWith('/') ||
+    /\.(?:html|js|css|webmanifest)$/i.test(url.pathname);
+
+  if (isAppCode) {
+    event.respondWith(
+      fetch(req, { cache: 'no-cache' })
+        .then(res => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then(c => c.put(req, copy));
+          }
+          return res;
+        })
+        .catch(() => caches.match(req).then(c => c || (req.mode === 'navigate' ? caches.match('./index.html') : undefined)))
+    );
+    return;
+  }
+
   event.respondWith(
     caches.match(req).then(cached => {
       const network = fetch(req).then(res => {
@@ -56,7 +76,7 @@ self.addEventListener('fetch', event => {
           caches.open(CACHE_NAME).then(c => c.put(req, copy));
         }
         return res;
-      }).catch(() => cached || (req.mode === 'navigate' ? caches.match('./index.html') : undefined));
+      }).catch(() => cached);
       return cached || network;
     })
   );

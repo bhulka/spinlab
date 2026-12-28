@@ -1836,5 +1836,13 @@ if (isSyncConfigured(S) && navigator.onLine) {
 
 // Register PWA Service Worker (works on https:// and http://localhost)
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
-  navigator.serviceWorker.register('./sw.js').catch(() => {});
+  let reloadedForUpdate = false;
+  navigator.serviceWorker.addEventListener?.('controllerchange', () => {
+    if (reloadedForUpdate) return;
+    reloadedForUpdate = true;
+    window.location.reload();
+  });
+  navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' })
+    .then(reg => { try { reg.update(); } catch {} })
+    .catch(() => {});
 }
