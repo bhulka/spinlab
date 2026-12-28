@@ -14,6 +14,8 @@
 const API_VERSION = 2;
 const PROP_TOKEN = 'SPINLAB_SECRET_TOKEN';
 const PROP_REV = 'SPINLAB_REVISION';
+const PROP_HASH_COUNT = 'SPINLAB_HASH_CHUNKS';
+const PROP_HASH_PREFIX = 'SPINLAB_HASH_';
 const CALC_MAX_ROWS = 601;
 
 const SHEETS = {
@@ -93,8 +95,13 @@ function inicializujSpinLab() {
   if (!props.getProperty(PROP_REV)) {
     props.setProperty(PROP_REV, '1');
   }
-  refreshStatistiky_(SpreadsheetApp.getActiveSpreadsheet());
-  Logger.log('SpinLab tajný klíč: ' + token);
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (ss) {
+    refreshStatistiky_(ss);
+    if (!props.getProperty(PROP_HASH_COUNT)) {
+      saveRecordHashes_(computeCanonicalHashes_(readAllCanonical_(ss)));
+    }
+  }
   return token;
 }
 
@@ -102,7 +109,7 @@ function zobrazitTajnyKlic() {
   const token = inicializujSpinLab();
   SpreadsheetApp.getUi().alert(
     'SpinLab tajný klíč',
-    'Zkopíruj tento klíč do Nastavení v aplikaci SpinLab:\n\n' + token,
+    'Zkopíruj tento klíč do Nastavení v aplikaci SpinLab (nikam ho nezveřejňuj):\n\n' + token,
     SpreadsheetApp.getUi().ButtonSet.OK
   );
 }
@@ -162,6 +169,13 @@ function doPost(e) {
     }
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (!ss) {
+      return jsonOut_({
+        ok: false,
+        error: 'Skript nemá přístup k nadřazené tabulce. Ověř, že je vázaný přímo na tabulku a správně nasazený.',
+      });
+    }
+
     const action = body.action || 'ping';
 
     if (action === 'ping') {
@@ -170,6 +184,7 @@ function doPost(e) {
         ok: true,
         version: API_VERSION,
         sheetName: ss.getName(),
+        sheetId: typeof ss.getId === 'function' ? ss.getId() : ss.getName(),
         revision: getRevision_(),
         pendingInboxCount: inbox.length,
         volnaId: computeVolnaId_(ss),
@@ -228,25 +243,166 @@ function formatCell_(val, tz) {
   return String(val).trim();
 }
 
+function normPctStr_(raw) {
+  const s = String(raw === null || raw === undefined ? '' : raw).replace(/\s/g, '').replace(',', '.');
+  if (s === '') return '';
+  if (s.slice(-1) === '%') {
+    const n = Number(s.slice(0, -1));
+    return isNaN(n) ? s : Math.round(n) + '%';
+  }
+  const n = Number(s);
+  if (isNaN(n)) return s;
+  if (n >= 0 && n <= 1) return Math.round(n * 100) + '%';
+  return Math.round(n) + '%';
+}
+
+function fnvHash_(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+  }
+  return h.toString(36);
+}
+
+function hashRecord_(tableKey, r) {
+  let tuple;
+  if (tableKey === 'profil') {
+    tuple = [r.Klíč, r.Kategorie, r.Položka, r.Hodnota, r.Poznámka];
+  } else if (tableKey === 'cile') {
+    tuple = [r.ID, r.Priorita, r.Dlouhodobý_cíl, r.Související_kódy, r.Ukazatel_pokroku, r.Aktivní];
+  } else if (tableKey === 'katalog') {
+    tuple = [r.Kód, r.Oblast, r.Téma, r.Kdy_vybrat, r.Otázka_k_hodnocení, r.Aktivní];
+  } else if (tableKey === 'plany') {
+    tuple = [
+      r.ID_bloku, r.Plán, r.Název_plánu, r.Pořadí, r.Cvičení,
+      r.Kód_tématu, r.Priorita, r.Minuty, r.Rozsah, r.Pauza,
+      r.Zadání, r.Schéma_JSON, r.Vlastní, r.Aktivní,
+    ];
+  } else if (tableKey === 'priprava') {
+    tuple = [
+      r.ID, r.Datum, r.Část_dne, r.Stav, r.Název,
+      r.ID_bloků, r.Minuty, r.Kód_tématu, r.Vazba_problém,
+      r.Zadání_sparing, r.Zdroj, r.ID_tréninku,
+    ];
+  } else if (tableKey === 'treninky') {
+    tuple = [
+      r.ID, r.Datum, r.Část_dne, r.Plán, r.ID_přípravy,
+      r.Název, r.Minuty, normPctStr_(r.Pro_sparinga), r.Zápasy, r.Sparing,
+      r.Poznámka, r.Odehrané_bloky_JSON || '[]', r.Pokusy_JSON || '[]', r.Zdroj,
+    ];
+  } else if (tableKey === 'hodnoceni') {
+    tuple = [
+      r.ID, r.ID_tréninku, r.Datum, r.Kód_tématu,
+      r.Situace, r.Známka, r.Podání_délka, r.Můj_potah,
+      r.Způsob_příjmu, r.Pozorování, r.Zdroj,
+    ];
+  } else if (tableKey === 'problemy') {
+    tuple = [
+      r.ID, r.První_trénink, r.Datum_vzniku, r.Kód_tématu, r.Situace,
+      r.Stav, r.Zjištění, r.Upřesnění, r.Příčina,
+      r.Doporučené_cvičení, r.Ověření, r.Vývoj, r.Zdroj,
+    ];
+  } else {
+    tuple = [];
+  }
+  return fnvHash_(tuple.map(v => String(v === null || v === undefined ? '' : v).trim()).join('\u001f'));
+}
+
+function recordKeyFor_(tableKey, r) {
+  if (tableKey === 'profil') return r.Klíč;
+  if (tableKey === 'katalog') return r.Kód;
+  if (tableKey === 'plany') return r.ID_bloku;
+  return r.ID;
+}
+
+function computeCanonicalHashes_(data) {
+  const map = {};
+  ['profil', 'cile', 'katalog', 'plany', 'priprava', 'treninky', 'hodnoceni', 'problemy'].forEach(tk => {
+    const list = Array.isArray(data[tk]) ? data[tk] : [];
+    list.forEach(r => {
+      const id = String(recordKeyFor_(tk, r) || '').trim();
+      if (!id) return;
+      map[tk + ':' + id] = hashRecord_(tk, r);
+    });
+  });
+  return map;
+}
+
+function saveRecordHashes_(hashMap) {
+  const props = PropertiesService.getScriptProperties();
+  const serialized = JSON.stringify(hashMap || {});
+  const chunkSize = 7000;
+  const chunks = Math.max(1, Math.ceil(serialized.length / chunkSize));
+  for (let i = 0; i < chunks; i++) {
+    props.setProperty(PROP_HASH_PREFIX + i, serialized.slice(i * chunkSize, (i + 1) * chunkSize));
+  }
+  props.setProperty(PROP_HASH_COUNT, String(chunks));
+}
+
+function loadRecordHashes_() {
+  const props = PropertiesService.getScriptProperties();
+  const count = Number(props.getProperty(PROP_HASH_COUNT) || '0');
+  if (!count) return null;
+  let joined = '';
+  for (let i = 0; i < count; i++) {
+    joined += props.getProperty(PROP_HASH_PREFIX + i) || '';
+  }
+  if (!joined) return null;
+  try {
+    return JSON.parse(joined);
+  } catch (e) {
+    return null;
+  }
+}
+
 function readSheetObjects_(ss, sheetName, expectedHeaders) {
   const ws = ss.getSheetByName(sheetName);
   if (!ws) return [];
   const lastRow = ws.getLastRow();
   if (lastRow < 2) return [];
   const tz = ss.getSpreadsheetTimeZone();
-  const cols = expectedHeaders.length;
-  const values = ws.getRange(2, 1, lastRow - 1, cols).getValues();
+  const lastCol = Math.max(ws.getLastColumn(), expectedHeaders.length);
+  const headerRow = ws.getRange(1, 1, 1, lastCol).getValues()[0].map(c => String(c || '').trim());
+  const colIndex = {};
+  expectedHeaders.forEach((h, idx) => {
+    const found = headerRow.indexOf(h);
+    colIndex[h] = found >= 0 ? found : idx;
+  });
+
+  const values = ws.getRange(2, 1, lastRow - 1, lastCol).getValues();
   const out = [];
   for (let i = 0; i < values.length; i++) {
     const row = values[i];
-    if (row.every(c => c === '' || c === null || c === undefined)) continue;
     const obj = {};
-    for (let c = 0; c < cols; c++) {
-      obj[expectedHeaders[c]] = formatCell_(row[c], tz);
+    let anyVal = false;
+    for (let c = 0; c < expectedHeaders.length; c++) {
+      const h = expectedHeaders[c];
+      const formatted = formatCell_(row[colIndex[h]], tz);
+      obj[h] = formatted;
+      if (formatted !== '') anyVal = true;
     }
+    if (!anyVal) continue;
     out.push(obj);
   }
   return out;
+}
+
+function readAllCanonical_(ss) {
+  return {
+    profil: readSheetObjects_(ss, SHEETS.profil, HEADERS.profil),
+    cile: readSheetObjects_(ss, SHEETS.cile, HEADERS.cile),
+    katalog: readSheetObjects_(ss, SHEETS.katalog, HEADERS.katalog),
+    plany: readSheetObjects_(ss, SHEETS.plany, HEADERS.plany),
+    priprava: readSheetObjects_(ss, SHEETS.priprava, HEADERS.priprava),
+    treninky: readSheetObjects_(ss, SHEETS.treninky, HEADERS.treninky),
+    hodnoceni: readSheetObjects_(ss, SHEETS.hodnoceni, HEADERS.hodnoceni),
+    problemy: readSheetObjects_(ss, SHEETS.problemy, HEADERS.problemy),
+  };
+}
+
+function makeFingerprint_(cells) {
+  return cells.slice(0, 18).map(c => String(c === null || c === undefined ? '' : c).trim()).join('\u001f');
 }
 
 function readInbox_(ss) {
@@ -269,26 +425,20 @@ function readInbox_(ss) {
   return rows;
 }
 
-function makeFingerprint_(cells) {
-  return [cells[0] || '', cells[1] || '', cells[2] || '', cells[4] || ''].join('|');
-}
-
 function handlePull_(ss) {
+  const data = readAllCanonical_(ss);
+  const currentHashes = computeCanonicalHashes_(data);
+  const lastWrittenHashes = loadRecordHashes_();
   return {
     ok: true,
     version: API_VERSION,
     revision: getRevision_(),
     sheetName: ss.getName(),
-    data: {
-      profil: readSheetObjects_(ss, SHEETS.profil, HEADERS.profil),
-      cile: readSheetObjects_(ss, SHEETS.cile, HEADERS.cile),
-      katalog: readSheetObjects_(ss, SHEETS.katalog, HEADERS.katalog),
-      plany: readSheetObjects_(ss, SHEETS.plany, HEADERS.plany),
-      priprava: readSheetObjects_(ss, SHEETS.priprava, HEADERS.priprava),
-      treninky: readSheetObjects_(ss, SHEETS.treninky, HEADERS.treninky),
-      hodnoceni: readSheetObjects_(ss, SHEETS.hodnoceni, HEADERS.hodnoceni),
-      problemy: readSheetObjects_(ss, SHEETS.problemy, HEADERS.problemy),
-    },
+    sheetId: typeof ss.getId === 'function' ? ss.getId() : ss.getName(),
+    data: data,
+    currentHashes: currentHashes,
+    lastWrittenHashes: lastWrittenHashes,
+    sheetHash: fnvHash_(JSON.stringify(currentHashes)),
     inbox: readInbox_(ss),
     volnaId: computeVolnaId_(ss),
   };
@@ -296,28 +446,84 @@ function handlePull_(ss) {
 
 function handlePush_(ss, body) {
   const curRev = getRevision_();
-  if (!body.force && body.baseRevision && Number(body.baseRevision) !== curRev) {
-    return {
-      ok: false,
-      conflict: true,
-      currentRevision: curRev,
-      error: 'Tabulka byla mezitím změněna (revize ' + curRev + '). Nejprve načti aktuální stav.',
-    };
+  if (!body.force) {
+    if (body.baseRevision === undefined || body.baseRevision === null || Number(body.baseRevision) !== curRev) {
+      return {
+        ok: false,
+        conflict: true,
+        currentRevision: curRev,
+        error: 'Tabulka má jinou revizi (' + curRev + '). Nejprve načti aktuální stav.',
+      };
+    }
+    if (body.expectedSheetHash) {
+      const liveHash = fnvHash_(JSON.stringify(computeCanonicalHashes_(readAllCanonical_(ss))));
+      if (liveHash !== body.expectedSheetHash) {
+        return {
+          ok: false,
+          conflict: true,
+          currentRevision: curRev,
+          error: 'Tabulka byla mezitím ručně upravena. Načti data znovu před uložením.',
+        };
+      }
+    }
   }
   writeCanonicalData_(ss, body.data || {});
   refreshStatistiky_(ss);
   const nextRev = bumpRevision_();
+  const nextData = readAllCanonical_(ss);
+  const nextHashes = computeCanonicalHashes_(nextData);
   return {
     ok: true,
     revision: nextRev,
     volnaId: computeVolnaId_(ss),
+    currentHashes: nextHashes,
+    lastWrittenHashes: nextHashes,
+    sheetHash: fnvHash_(JSON.stringify(nextHashes)),
     inbox: readInbox_(ss),
   };
 }
 
+function resolveInboxTargets_(inbox, requested) {
+  const usedRows = {};
+  const matched = [];
+  const missing = [];
+  requested.forEach(item => {
+    const reqRow = Number(item.rowNumber);
+    const reqFp = item.fingerprint || '';
+    let hit = null;
+    // 1. Exact rowNumber + exact full 18-col fingerprint
+    for (let i = 0; i < inbox.length; i++) {
+      const cand = inbox[i];
+      if (usedRows[cand.rowNumber]) continue;
+      if (cand.rowNumber === reqRow && (!reqFp || cand.fingerprint === reqFp)) {
+        hit = cand;
+        break;
+      }
+    }
+    // 2. Fallback: row shifted after an earlier deletion -> locate by exact full fingerprint
+    if (!hit && reqFp) {
+      for (let i = 0; i < inbox.length; i++) {
+        const cand = inbox[i];
+        if (usedRows[cand.rowNumber]) continue;
+        if (cand.fingerprint === reqFp) {
+          hit = cand;
+          break;
+        }
+      }
+    }
+    if (hit) {
+      usedRows[hit.rowNumber] = true;
+      matched.push({ item: item, inboxRow: hit });
+    } else {
+      missing.push(reqRow || 0);
+    }
+  });
+  return { matched: matched, missing: missing };
+}
+
 function handleCommitInbox_(ss, body) {
   const curRev = getRevision_();
-  if (!body.force && body.baseRevision && Number(body.baseRevision) !== curRev) {
+  if (!body.force && (body.baseRevision === undefined || body.baseRevision === null || Number(body.baseRevision) !== curRev)) {
     return {
       ok: false,
       conflict: true,
@@ -326,73 +532,103 @@ function handleCommitInbox_(ss, body) {
     };
   }
 
-  if (body.data) {
-    writeCanonicalData_(ss, body.data);
-  }
-
   const wsNew = ss.getSheetByName(SHEETS.nove);
   const wsArch = ss.getSheetByName(SHEETS.archiv);
   const tz = ss.getSpreadsheetTimeZone();
   const nowStr = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm');
 
-  // 1. Mark held rows (column S = 19)
-  const holdRows = Array.isArray(body.holdRows) ? body.holdRows : [];
-  holdRows.forEach(h => {
-    const r = Number(h.rowNumber);
-    if (!wsNew || !r || r < 2 || r > wsNew.getLastRow()) return;
-    const currentCells = wsNew.getRange(r, 1, 1, HEADERS.nove.length).getValues()[0].map(c => formatCell_(c, tz));
-    if (!h.fingerprint || makeFingerprint_(currentCells) === h.fingerprint) {
-      wsNew.getRange(r, HEADERS.nove.length).setValue(h.statusText || 'Ke kontrole');
-    }
+  const liveInbox = readInbox_(ss);
+  const archiveReq = Array.isArray(body.archiveRows) ? body.archiveRows : [];
+  const holdReq = Array.isArray(body.holdRows) ? body.holdRows : [];
+
+  // 1. Verify ALL archive targets BEFORE mutating any canonical table or sheet!
+  const archResolved = resolveInboxTargets_(liveInbox, archiveReq);
+  if (archResolved.missing.length) {
+    return {
+      ok: false,
+      conflict: true,
+      currentRevision: curRev,
+      skippedRows: archResolved.missing,
+      inbox: liveInbox,
+      error: 'Vstupní řádky v Nové_záznamy se během přenosu změnily nebo přesunuly. Synchronizuj znovu.',
+    };
+  }
+
+  // Verify hold targets as well (among rows not being archived)
+  const archivedRowSet = {};
+  archResolved.matched.forEach(m => { archivedRowSet[m.inboxRow.rowNumber] = true; });
+  const remainingInbox = liveInbox.filter(r => !archivedRowSet[r.rowNumber]);
+  const holdResolved = resolveInboxTargets_(remainingInbox, holdReq);
+
+  // 2. Write canonical tables ONLY AFTER full inbox verification passed
+  if (body.data) {
+    writeCanonicalData_(ss, body.data);
+  }
+
+  // 3. Append to Archiv_zápisů BEFORE deleting from Nové_záznamy (safe against mid-step failure + idempotent)
+  const existingArchKeys = {};
+  if (wsArch && wsArch.getLastRow() >= 2) {
+    const existingArch = wsArch.getRange(2, 1, wsArch.getLastRow() - 1, 19).getValues();
+    existingArch.forEach(r => {
+      const cells = r.map(c => formatCell_(c, tz));
+      existingArchKeys[makeFingerprint_(cells) + '|' + (cells[18] || '')] = true;
+    });
+  }
+
+  const rowsToAppend = [];
+  archResolved.matched.forEach(m => {
+    const resultText = m.item.result || 'Převzato automaticky';
+    const key = m.inboxRow.fingerprint + '|' + resultText;
+    if (existingArchKeys[key]) return;
+    existingArchKeys[key] = true;
+    rowsToAppend.push(
+      m.inboxRow.cells.slice(0, 18).concat([resultText, m.item.reason || '', nowStr])
+    );
   });
 
-  // 2. Archive processed/rejected rows bottom-up with fingerprint guard
-  const archiveRows = (Array.isArray(body.archiveRows) ? body.archiveRows : [])
-    .slice()
-    .sort((a, b) => Number(b.rowNumber) - Number(a.rowNumber));
-
-  const archived = [];
-  const skipped = [];
-
-  archiveRows.forEach(item => {
-    const r = Number(item.rowNumber);
-    if (!wsNew || !r || r < 2 || r > wsNew.getLastRow()) {
-      skipped.push(r);
-      return;
-    }
-    const raw = wsNew.getRange(r, 1, 1, HEADERS.nove.length).getValues()[0];
-    const cells = raw.map(c => formatCell_(c, tz));
-    if (item.fingerprint && makeFingerprint_(cells) !== item.fingerprint) {
-      skipped.push(r);
-      return;
-    }
-    const archRow = cells.slice(0, 18).concat([
-      item.result || 'Převzato automaticky',
-      item.reason || '',
-      nowStr,
-    ]);
-    archived.unshift(archRow);
-    wsNew.deleteRow(r);
-  });
-
-  if (wsArch && archived.length) {
+  if (wsArch && rowsToAppend.length) {
     const startRow = Math.max(2, wsArch.getLastRow() + 1);
-    wsArch.getRange(startRow, 1, archived.length, HEADERS.archiv.length).setValues(archived);
+    wsArch.getRange(startRow, 1, rowsToAppend.length, HEADERS.archiv.length).setValues(rowsToAppend);
+  }
+
+  // 4. Delete archived rows from Nové_záznamy bottom-up
+  if (wsNew && archResolved.matched.length) {
+    const toDelete = archResolved.matched
+      .map(m => m.inboxRow.rowNumber)
+      .sort((a, b) => b - a);
+    toDelete.forEach(rowNum => wsNew.deleteRow(rowNum));
+  }
+
+  // 5. Mark held rows' Stav_zpracování after row shifts (re-locating by fingerprint!)
+  if (wsNew && holdResolved.matched.length) {
+    const afterDeleteInbox = readInbox_(ss);
+    const reResolvedHolds = resolveInboxTargets_(afterDeleteInbox, holdReq);
+    reResolvedHolds.matched.forEach(m => {
+      wsNew.getRange(m.inboxRow.rowNumber, HEADERS.nove.length).setValue(m.item.statusText || 'Ke kontrole');
+    });
   }
 
   refreshStatistiky_(ss);
   const nextRev = bumpRevision_();
+  const freshData = readAllCanonical_(ss);
+  const freshHashes = computeCanonicalHashes_(freshData);
+  saveRecordHashes_(freshHashes);
+
   return {
     ok: true,
     revision: nextRev,
-    archivedCount: archived.length,
-    skippedRows: skipped,
+    archivedCount: archResolved.matched.length,
+    skippedRows: [],
     volnaId: computeVolnaId_(ss),
+    currentHashes: freshHashes,
+    lastWrittenHashes: freshHashes,
+    sheetHash: fnvHash_(JSON.stringify(freshHashes)),
     inbox: readInbox_(ss),
   };
 }
 
 function writeCanonicalData_(ss, data) {
+  if (!data || typeof data !== 'object') return;
   if (Array.isArray(data.profil)) writeTable_(ss, SHEETS.profil, HEADERS.profil, data.profil);
   if (Array.isArray(data.cile)) writeTable_(ss, SHEETS.cile, HEADERS.cile, data.cile);
   if (Array.isArray(data.katalog)) writeTable_(ss, SHEETS.katalog, HEADERS.katalog, data.katalog);
@@ -401,6 +637,9 @@ function writeCanonicalData_(ss, data) {
   if (Array.isArray(data.treninky)) writeTable_(ss, SHEETS.treninky, HEADERS.treninky, data.treninky, { percentCol: 8 });
   if (Array.isArray(data.hodnoceni)) writeTable_(ss, SHEETS.hodnoceni, HEADERS.hodnoceni, data.hodnoceni, { topicLookupCol: 5 });
   if (Array.isArray(data.problemy)) writeTable_(ss, SHEETS.problemy, HEADERS.problemy, data.problemy);
+
+  // Persist record hashes right after canonical write so manual sheet edits are always detectable!
+  saveRecordHashes_(computeCanonicalHashes_(readAllCanonical_(ss)));
 }
 
 function writeTable_(ss, sheetName, headers, records, opts) {
@@ -410,32 +649,70 @@ function writeTable_(ss, sheetName, headers, records, opts) {
     ws = ss.insertSheet(sheetName);
     ws.getRange(1, 1, 1, headers.length).setValues([headers]);
   }
+
+  const lastCol = Math.max(ws.getLastColumn(), headers.length);
+  const headerRow = ws.getRange(1, 1, 1, lastCol).getValues()[0].map(c => String(c || '').trim());
+  const colPositions = headers.map((h, idx) => {
+    const found = headerRow.indexOf(h);
+    return found >= 0 ? found : idx;
+  });
+
+  // Preserve any extra user-added columns beyond our managed headers
   const lastRow = ws.getLastRow();
   if (lastRow > 1) {
-    ws.getRange(2, 1, lastRow - 1, Math.max(headers.length, ws.getLastColumn())).clearContent();
+    // Clear only our managed columns (never wipe extra user columns!)
+    const existing = ws.getRange(2, 1, lastRow - 1, lastCol).getValues();
+    const managedSet = {};
+    colPositions.forEach(p => { managedSet[p] = true; });
+    const hasExtraCols = lastCol > headers.length;
+    if (!hasExtraCols) {
+      ws.getRange(2, 1, lastRow - 1, headers.length).clearContent();
+    } else {
+      const cleaned = existing.map(r => r.map((val, cIdx) => (managedSet[cIdx] ? '' : val)));
+      ws.getRange(2, 1, lastRow - 1, lastCol).setValues(cleaned);
+    }
   }
   if (!records.length) return;
 
+  const existingRows = lastCol > headers.length && ws.getLastRow() > 1
+    ? ws.getRange(2, 1, Math.max(records.length, ws.getLastRow() - 1), lastCol).getValues()
+    : null;
+
   const matrix = records.map((rec, idx) => {
     const rowNum = idx + 2;
-    return headers.map((h, colIdx) => {
+    const outRow = existingRows && existingRows[idx]
+      ? existingRows[idx].slice(0, lastCol)
+      : Array.from({ length: lastCol }, () => '');
+
+    headers.forEach((h, colIdx) => {
+      const targetCol = colPositions[colIdx];
       if (opts.topicLookupCol && colIdx + 1 === opts.topicLookupCol) {
-        return '=IF(D' + rowNum + '="","",IFERROR(VLOOKUP(D' + rowNum + ',\'Katalog\'!$A$2:$C$300,3,FALSE),D' + rowNum + '))';
+        outRow[targetCol] = '=IF(D' + rowNum + '="","",IFERROR(VLOOKUP(D' + rowNum + ',\'Katalog\'!$A$2:$C$300,3,FALSE),D' + rowNum + '))';
+        return;
       }
       let v = rec[h];
-      if (v === null || v === undefined) return '';
-      if (opts.percentCol && colIdx + 1 === opts.percentCol && v !== '') {
-        const num = Number(String(v).replace('%', '').replace(',', '.'));
-        if (!isNaN(num)) return num > 1 ? num / 100 : num;
+      if (v === null || v === undefined) {
+        outRow[targetCol] = '';
+        return;
       }
-      return v;
+      if (opts.percentCol && colIdx + 1 === opts.percentCol && v !== '') {
+        const rawStr = String(v).trim();
+        const hasPct = rawStr.indexOf('%') !== -1;
+        const num = Number(rawStr.replace('%', '').replace(',', '.'));
+        if (!isNaN(num)) {
+          outRow[targetCol] = hasPct ? num / 100 : (num > 1 ? num / 100 : num);
+          return;
+        }
+      }
+      outRow[targetCol] = v;
     });
+    return outRow;
   });
 
-  const range = ws.getRange(2, 1, matrix.length, headers.length);
-  range.setValues(matrix);
+  ws.getRange(2, 1, matrix.length, lastCol).setValues(matrix);
   if (opts.percentCol) {
-    ws.getRange(2, opts.percentCol, matrix.length, 1).setNumberFormat('0%');
+    const pctTarget = colPositions[opts.percentCol - 1] + 1;
+    ws.getRange(2, pctTarget, matrix.length, 1).setNumberFormat('0%');
   }
 }
 

@@ -4,7 +4,30 @@ import { btn, esc, hint, icon } from './utils.js';
 const TABLE_BASE = `<path d="M56 19 H244 L278 181 H22 Z" fill="#087e82" stroke="#dcf4f3" stroke-width="2.6" stroke-linejoin="round"/><path d="M150 20V180" stroke="#a2d0d5" stroke-width="1.5"/><path d="M32 98H268" stroke="#0a344b" stroke-width="12"/><path d="M32 92H268" stroke="#e1faf9" stroke-width="2.6"/><path d="M33 99H267" stroke="#7198a4" stroke-width="7" stroke-dasharray="1 3"/>`;
 const PLAYER_COLORS = ['#ff9b77', '#d9ff6b'];
 
+/**
+ * Recognizes stroke sequences in drill names such as "2× FH, 2× BH" or "2xFh, 2xBh".
+ * Returns array of 'FH' | 'BH' strokes, or [] if not a pure stroke sequence.
+ */
+export function parseStrokeSequence(name) {
+  const text = String(name || '').trim();
+  if (!text) return [];
+  const rx = /(?:(?:\b(\d+)\s*[x×]\s*)|\b)(FH|BH)\b/gi;
+  const matches = [...text.matchAll(rx)];
+  if (!matches.length) return [];
+  // Ensure the name primarily describes strokes (avoid matching unrelated prose containing FH/BH)
+  const stripped = text.replace(rx, '').replace(/[,;+\-–—→\/\s·]/g, '');
+  if (stripped.length > 0) return [];
+  const seq = [];
+  for (const m of matches) {
+    const count = Math.min(8, Math.max(1, Number(m[1] || 1)));
+    const side = m[2].toUpperCase();
+    for (let i = 0; i < count; i++) seq.push(side);
+  }
+  return seq;
+}
+
 export function getMoves(block) {
+  if (!block) return [];
   if (Array.isArray(block.route) && block.route.length) return block.route;
   if (block.id === 'T1-06') {
     return [
@@ -22,11 +45,17 @@ export function getMoves(block) {
     ];
   }
   if (block.id === 'T3-02') return DEFAULT_ROUTES.BH2;
+  if (!block.topicCode) return [];
   return DEFAULT_ROUTES[block.topicCode === 'TA1' ? 'FH3' : block.topicCode] || [];
 }
 
 function computeLanes(moves) {
-  const lines = moves.map(([a, z, me], i) => ({ i, me: Number(me), zone: Number(me) ? [Number(z), Number(a)] : [Number(a), Number(z)], x: [] }));
+  const lines = moves.map(([a, z, me], i) => ({
+    i,
+    me: Number(me),
+    zone: Number(me) ? [Number(z), Number(a)] : [Number(a), Number(z)],
+    x: [],
+  }));
   for (let end = 0; end < 2; end++) {
     for (let zone = 0; zone < 3; zone++) {
       const group = lines
@@ -88,12 +117,18 @@ export function renderCourtSvg(block, index = -1, small = false) {
     }
   }
 
-  const score = block.topicCode === 'ZA1'
-    ? (block.plan === 'T3' ? '9:9' : '7:7')
-    : block.name === 'Zápas' ? '0:0' : (block.topicCode || 'BH / FH');
+  const seq = !m.length ? parseStrokeSequence(block.name) : [];
+  const labelText = seq.length
+    ? seq.join(' → ')
+    : block.topicCode === 'ZA1'
+      ? (block.plan === 'T3' ? '9:9' : '7:7')
+      : block.name === 'Zápas' ? '0:0' : (block.topicCode || 'BH / FH');
+  const fontSize = labelText.length > 10 ? 18 : 30;
+  const boxW = labelText.length > 10 ? 228 : 138;
+  const boxX = (300 - boxW) / 2;
   const center = m.length
     ? ''
-    : `<rect x="81" y="69" width="138" height="62" rx="14" fill="#102c40"/><text x="150" y="111" text-anchor="middle" fill="#d9ff6b" font-size="30" font-weight="700">${esc(score)}</text>`;
+    : `<rect x="${boxX}" y="69" width="${boxW}" height="62" rx="14" fill="#102c40"/><text x="150" y="109" text-anchor="middle" fill="#d9ff6b" font-size="${fontSize}" font-weight="700">${esc(labelText)}</text>`;
   return `<svg viewBox="0 0 300 200" ${small ? 'aria-hidden="true"' : `role="img" aria-label="${esc(caption)}"`}>${TABLE_BASE}${layer.join('')}${labels.join('')}${center}</svg>`;
 }
 
@@ -109,6 +144,11 @@ export function renderGraphic(block, step = -1) {
 
   const m = getMoves(block);
   if (!m.length) {
+    const seq = parseStrokeSequence(block.name);
+    if (seq.length) {
+      return `<div class="dia">${renderCourtSvg(block)}<div class="legend">Pořadí vlastních úderů: ${esc(seq.join(' → '))}</div></div>
+        ${hint('Téma, rotace, směry i návraty sparinga jsou zatím neurčené. Chceš-li vykreslit celou výměnu se šipkami, použij <b>Upravit → Doplnit výměnu</b>.')}`;
+    }
     const legend = block.topicCode === 'ZA1'
       ? (block.plan === 'T3' ? '9:9 · 10:8 · 8:10' : '7:7 · 9:9')
       : block.name === 'Zápas' ? 'Volná hra' : 'Cvičení bez pevného pořadí úderů';

@@ -135,6 +135,7 @@ header { background: var(--paper); border-bottom: 1px solid var(--border); posit
 .syncbtn.alert { border-color: var(--warn); background: var(--peach); color: var(--warn); }
 .syncbtn.ok { border-color: transparent; background: var(--soft); color: var(--accent); }
 .syncbtn .ico { width: 17px; height: 17px; }
+.syncdot { width: 8px; height: 8px; border-radius: 50%; background: var(--amber); display: inline-block; flex: none; }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 

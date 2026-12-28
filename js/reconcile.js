@@ -46,7 +46,7 @@ export function parseTsvInbox(raw) {
     const obj = {
       rowNumber: rowIndex++,
       cells,
-      fingerprint: [cells[0], cells[1], cells[2], cells[4]].join('|'),
+      fingerprint: cells.slice(0, 18).map(c => String(c ?? '').trim()).join('\u001f'),
       fromTsv: true,
     };
     INBOX_HEADERS.forEach((h, i) => { obj[h] = cells[i] || ''; });

@@ -15,6 +15,8 @@ import {
   sheetPayloadToState,
   stateToSheetPayload,
 } from '../js/state.js';
+import { mergeStatesThreeWay, undoLastSync } from '../js/sync.js';
+import { parseStrokeSequence } from '../js/diagrams.js';
 
 test('Dec 20 Step 1: two 2-hour trainings same day + ratings + problem auto-accept cleanly', () => {
   const initial = createEmptyState(true);
@@ -211,4 +213,67 @@ test('Sheet payload round-trip preserves custom exercises with routes, problems,
   assert.equal(restored.problems.length, state.problems.length);
   assert.deepEqual(restored.problems.find(p => p.id === 'PR0002').history, state.problems.find(p => p.id === 'PR0002').history);
   assert.equal(restored.prepared.length, 1);
+});
+
+test('3-way merge auto-merges unrelated Sheet + mobile edits and flags true same-field conflict', () => {
+  const base = reconcileInbox(createEmptyState(true), parseTsvInbox(SAMPLE_DEC20_STEP1_TSV)).nextState;
+  const local = structuredClone(base);
+  const remote = structuredClone(base);
+
+  // Unrelated edits: mobile changes TR0007 minutes, Sheet changes H0015 grade
+  local.trainings.find(t => t.id === 'TR0007').minutes = 110;
+  remote.ratings.find(r => r.id === 'H0015').grade = 2;
+
+  const merged = mergeStatesThreeWay(local, remote, { baseSnapshot: base });
+  assert.equal(merged.fieldConflicts.length, 0);
+  assert.equal(merged.needsPush, true);
+  assert.equal(merged.mergedState.trainings.find(t => t.id === 'TR0007').minutes, 110);
+  assert.equal(merged.mergedState.ratings.find(r => r.id === 'H0015').grade, 2);
+
+  // True conflict: both sides edit H0015 grade differently
+  local.ratings.find(r => r.id === 'H0015').grade = 4;
+  const conflicted = mergeStatesThreeWay(local, remote, { baseSnapshot: base });
+  assert.equal(conflicted.fieldConflicts.length, 1);
+  assert.equal(conflicted.fieldConflicts[0].id, 'H0015');
+  assert.equal(conflicted.fieldConflicts[0].local, 4);
+  assert.equal(conflicted.fieldConflicts[0].remote, 2);
+});
+
+test('undoLastSync reverts only collections untouched since the last sync', () => {
+  const beforeSync = createEmptyState(true);
+  const afterSync = reconcileInbox(beforeSync, parseTsvInbox(SAMPLE_DEC20_STEP1_TSV)).nextState;
+  afterSync.sync.baseSnapshot = structuredClone({
+    profile: afterSync.profile,
+    goals: afterSync.goals,
+    topics: afterSync.topics,
+    blocks: afterSync.blocks,
+    customPlans: afterSync.customPlans,
+    prepared: afterSync.prepared,
+    trainings: afterSync.trainings,
+    ratings: afterSync.ratings,
+    problems: afterSync.problems,
+  });
+  afterSync.sync.lastUndoSnapshot = structuredClone({
+    profile: beforeSync.profile,
+    goals: beforeSync.goals,
+    topics: beforeSync.topics,
+    blocks: beforeSync.blocks,
+    customPlans: beforeSync.customPlans,
+    prepared: beforeSync.prepared,
+    trainings: beforeSync.trainings,
+    ratings: beforeSync.ratings,
+    problems: beforeSync.problems,
+  });
+
+  // User manually edits a goal after sync -> must NOT be reverted; untouched trainings MUST revert
+  afterSync.goals[0].title = 'Ručně upravený cíl po syncu';
+  const reverted = undoLastSync(afterSync);
+  assert.equal(reverted.trainings.length, 6);
+  assert.equal(reverted.goals[0].title, 'Ručně upravený cíl po syncu');
+});
+
+test('parseStrokeSequence recognizes 2× FH, 2× BH and 2xFh, 2xBh without false positives', () => {
+  assert.deepEqual(parseStrokeSequence('2× FH, 2× BH'), ['FH', 'FH', 'BH', 'BH']);
+  assert.deepEqual(parseStrokeSequence('2xFh, 2xBh'), ['FH', 'FH', 'BH', 'BH']);
+  assert.deepEqual(parseStrokeSequence('Dva bekhendy'), []);
 });

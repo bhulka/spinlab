@@ -1,8 +1,8 @@
 import { BASE_PLANS, DEFAULT_BLOCKS, PILOT_DATASET, QUICK_SPARRING, SAMPLE_DEC20_STEP1_TSV, SAMPLE_DEC20_STEP2_FIX_TSV } from './default-data.js';
 import { getMoves, renderGraphic } from './diagrams.js';
 import { applyReviewDecision, parseTsvInbox, reconcileInbox } from './reconcile.js';
-import { allocateId, createEmptyState, loadState, normalizeState, saveState, sortStateCollections } from './state.js';
-import { buildPairingUrl, commitReviewToSheet, consumePairingHash, isSyncConfigured, pingSync, syncWithSheet } from './sync.js';
+import { allocateId, createEmptyState, loadState, normalizeState, restoreBackupState, saveState, sortStateCollections } from './state.js';
+import { buildPairingUrl, commitReviewToSheet, consumePairingHash, isSyncConfigured, mergeStatesThreeWay, pingSync, syncWithSheet, undoLastSync } from './sync.js';
 import {
   renderBlockDetailModal,
   renderBlockEditorModal,
@@ -64,9 +64,12 @@ let draftGoal = null;
 let draftGoalIsNew = false;
 let draftProfile = null;
 let pendingBackup = null;
+let pendingFieldConflict = null;
+let localMutationSeq = 0;
 let noticeTimer = null;
 
 function persist(markDirty = false) {
+  if (markDirty) localMutationSeq++;
   ui.localOk = saveState(S, markDirty);
   if (!ui.localOk) toast('Úložiště není dostupné. Exportuj zálohu v Nastavení.');
 }
@@ -110,11 +113,12 @@ function renderShell() {
   const configured = isSyncConfigured(S);
   let syncBtn = '';
   if (pending > 0) {
-    syncBtn = btn('reviews', `<span class="synctext">Ke kontrole</span><span class="countpill">${pending}</span>`, 'syncbtn alert', 'alert');
+    syncBtn = btn('reviews', `<span class="synctext">Ke kontrole</span><span class="countpill">${pending}</span>`, 'syncbtn alert', 'alert', `aria-label="Ke kontrole z Gemini: ${pending}"`);
   } else if (configured) {
     const cls = S.sync.dirty ? 'syncbtn dirty' : 'syncbtn ok';
     const label = ui.syncing ? 'Sync…' : S.sync.dirty ? 'Neodesláno' : 'Sync';
-    syncBtn = btn('sync', `<span class="synctext">${label}</span>`, cls, 'sync', ui.syncing ? 'disabled' : '');
+    const aria = S.sync.dirty ? 'Synchronizovat (neodeslané změny)' : 'Synchronizovat s Google Tabulkou';
+    syncBtn = btn('sync', `${S.sync.dirty ? '<span class="syncdot" aria-hidden="true"></span>' : ''}<span class="synctext">${label}</span>`, cls, 'sync', `${ui.syncing ? 'disabled ' : ''}aria-label="${aria}" title="${aria}"`);
   }
 
   byId('bar').innerHTML =
@@ -201,18 +205,46 @@ async function runSync(forcePush = false) {
   if (ui.syncing) return;
   ui.syncing = true;
   renderShell();
+  const startSeq = localMutationSeq;
+  const preSyncLocal = structuredClone(S);
   try {
     const res = await syncWithSheet(S, { forcePush });
     if (res.conflict) {
-      openDialog({
-        title: 'Konflikt synchronizace',
-        body: `<p>${esc(res.message)}</p><p class="sm">Můžeš buď načíst novější verzi ze Google Tabulky (lokální neodeslané úpravy se nahradí), nebo vynutit odeslání z tohoto zařízení.</p>`,
-        foot: btn('pulloverwrite', 'Načíst z Tabulky') + btn('forcepush', 'Přepsat Tabulku mým stavem', 'btn danger'),
-      });
+      if (Array.isArray(res.fieldConflicts) && res.fieldConflicts.length && res.remoteState) {
+        pendingFieldConflict = {
+          conflicts: res.fieldConflicts,
+          remoteState: res.remoteState,
+          revision: res.currentRevision,
+          choices: res.fieldConflicts.map(() => 'remote'),
+        };
+        openFieldConflictDialog();
+      } else {
+        openDialog({
+          title: 'Konflikt synchronizace',
+          body: `<p>${esc(res.message)}</p><p class="sm">Tabulka byla změněna jinde. Než cokoli přepíšeš, zálohuj lokální JSON nebo zkus bezpečné sloučení.</p>`,
+          foot: btn('backup', 'Stáhnout zálohu') + btn('safemerge', 'Zkusit sloučit změny', 'btn primary'),
+        });
+      }
       return;
     }
-    S = res.state;
-    persist(false);
+
+    let nextState = res.state;
+    // Preserve any local edits created in-flight while network sync was waiting!
+    if (localMutationSeq !== startSeq) {
+      const merged = mergeStatesThreeWay(S, nextState, { baseSnapshot: preSyncLocal, unionOnly: false });
+      nextState = merged.mergedState;
+      nextState.sync = {
+        ...nextState.sync,
+        dirty: true,
+        pendingReviews: [...(nextState.sync.pendingReviews || [])],
+      };
+      S = nextState;
+      saveState(S, false);
+    } else {
+      S = nextState;
+      persist(false);
+    }
+
     render();
     if (res.pendingReviews.length) {
       toast(`Převzato ${res.autoAccepted.length}, ke kontrole čeká ${res.pendingReviews.length}.`);
@@ -230,20 +262,45 @@ async function runSync(forcePush = false) {
   }
 }
 
+function openFieldConflictDialog() {
+  if (!pendingFieldConflict) return;
+  const { conflicts, choices } = pendingFieldConflict;
+  openDialog({
+    title: `Konflikt polí (${conflicts.length})`,
+    body: `<p class="sm">Totéž pole bylo upraveno v telefonu i v Google Tabulce. U každé položky vyber, kterou hodnotu ponechat:</p>
+      ${conflicts.map((c, i) => `<div class="card pad stack smallspace">
+        <div><strong>${esc(c.id)} · ${esc(c.field)}</strong> <span class="meta">(${esc(c.collection)})</span></div>
+        <div class="cols">
+          ${btn(`fc:${i}:local`, `Mobil: ${esc(c.local === '' || c.local == null ? '(prázdné)' : String(c.local))}`, choices[i] === 'local' ? 'btn primary' : 'btn')}
+          ${btn(`fc:${i}:remote`, `Tabulka: ${esc(c.remote === '' || c.remote == null ? '(prázdné)' : String(c.remote))}`, choices[i] === 'remote' ? 'btn primary' : 'btn')}
+        </div>
+      </div>`).join('')}`,
+    foot: btn('close', 'Zrušit') + btn('applyfc', 'Použít vybrané hodnoty a uložit', 'btn primary', 'check'),
+  });
+}
+
 async function resolveReview(index, decision) {
   const rev = (S.sync.pendingReviews || [])[index];
   if (!rev) return;
+  if (rev.fromCanonical) {
+    S.sync.pendingReviews = (S.sync.pendingReviews || []).filter((_, i) => i !== index);
+    persist(false);
+    render();
+    if (S.sync.pendingReviews.length) openDialog(renderReviewsModal(S));
+    else closeModal();
+    return;
+  }
   const { nextState, archiveEntry } = applyReviewDecision(S, rev, decision);
   nextState.sync.pendingReviews = (nextState.sync.pendingReviews || []).filter((_, i) => i !== index);
   S = nextState;
-  persist(!rev.fromTsv);
+  persist(decision === 'approve');
 
   // If connected to Google Sheets and row came from live sheet, archive immediately
   if (!rev.fromTsv && isSyncConfigured(S)) {
     try {
       const res = await commitReviewToSheet(S, archiveEntry);
       if (res.conflict) {
-        toast('Tabulka se mezitím změnila — spusť synchronizaci znovu.');
+        toast(res.message || 'Tabulka se mezitím změnila — spusť synchronizaci znovu.');
       } else if (res.synced) {
         S = res.state;
         persist(false);
@@ -278,28 +335,7 @@ function openNewTraining(fromActive = false, existingTr = null) {
       ? a.list.flatMap((b, i) => a.counts[i]?.[1] ? [{ id: b.id, i, plan: b.minutes, actual: '' }] : [])
       : [];
     const counts = a ? played.map(x => [x.id, ...a.counts[x.i]]) : [];
-    const autoTopics = a ? [...new Set(a.list.map(b => b.topicCode).filter(Boolean))].slice(0, 4) : [];
     const trId = allocateId(S, 'TR');
-    const tempRatings = [];
-    const usedH = S.ratings.map(x => x.id);
-    for (const code of autoTopics) {
-      const hId = allocateId({ ...S, ratings: [...S.ratings, ...tempRatings] }, 'H');
-      usedH.push(hId);
-      tempRatings.push({
-        id: hId,
-        trainingId: trId,
-        date: a ? a.date : day(),
-        topicCode: code,
-        context: 'Cvičení',
-        grade: '',
-        serveLength: '',
-        rubber: '',
-        receiveKind: '',
-        note: '',
-        source: 'Aplikace',
-        updatedAt: nowStamp(),
-      });
-    }
     draftTraining = {
       id: trId,
       date: a ? a.date : day(),
@@ -307,7 +343,7 @@ function openNewTraining(fromActive = false, existingTr = null) {
       plan: a?.planId || '',
       prepId: a?.prepId || '',
       name: a ? a.name : '',
-      minutes: a ? a.list.reduce((s, b) => s + (Number(b.minutes) || 0), 0) || '' : '',
+      minutes: '',
       share: '',
       matches: '',
       partner: '',
@@ -316,7 +352,7 @@ function openNewTraining(fromActive = false, existingTr = null) {
       counts,
       source: 'Aplikace',
       updatedAt: nowStamp(),
-      ratings: tempRatings,
+      ratings: [],
     };
   }
   openDialog(renderTrainingEntryModal(S, draftTraining, afterSession));
@@ -431,6 +467,50 @@ function handleAction(cmd) {
     case 'sync':
       runSync(false);
       break;
+    case 'safemerge':
+      S.sync.revision = 0;
+      closeModal();
+      runSync(false);
+      break;
+    case 'fc': {
+      const [idxStr, side] = v.split(':');
+      if (pendingFieldConflict) {
+        pendingFieldConflict.choices[Number(idxStr)] = side;
+        openFieldConflictDialog();
+      }
+      break;
+    }
+    case 'applyfc': {
+      if (!pendingFieldConflict) break;
+      const { conflicts, remoteState, choices, revision } = pendingFieldConflict;
+      const merged = mergeStatesThreeWay(S, remoteState, { baseSnapshot: S.sync.baseSnapshot, unionOnly: false }).mergedState;
+      const idKeyOf = col => (col === 'profile' ? 'key' : col === 'topics' ? 'code' : 'id');
+      conflicts.forEach((c, i) => {
+        const chosen = choices[i] === 'local' ? c.local : c.remote;
+        if (c.field === '_deleted') return;
+        const arr = merged[c.collection];
+        const rec = Array.isArray(arr) ? arr.find(x => x[idKeyOf(c.collection)] === c.id) : null;
+        if (rec) rec[c.field] = chosen;
+      });
+      S = merged;
+      S.sync.revision = revision || S.sync.revision;
+      S.sync.dirty = true;
+      pendingFieldConflict = null;
+      persist(true);
+      closeModal();
+      runSync(true);
+      break;
+    }
+    case 'undosync': {
+      const reverted = undoLastSync(S);
+      if (!reverted) return toast('Žádný krok synchronizace k vrácení.');
+      S = reverted;
+      persist(true);
+      closeModal();
+      render();
+      toast('Poslední synchronizace vrácena u nezměněných polí.');
+      break;
+    }
     case 'forcepush':
       closeModal();
       runSync(true);
@@ -683,9 +763,9 @@ function handleAction(cmd) {
         planName: 'Vlastní cvičení',
         order: nextNum,
         name: '',
-        topicCode: 'BH3',
+        topicCode: '',
         priority: 0,
-        minutes: 10,
+        minutes: '',
         dose: '',
         rest: '',
         hint: '',
@@ -902,13 +982,31 @@ function handleAction(cmd) {
     case 'delete':
       confirmAsk(`Smazat trénink ${v} včetně jeho hodnocení?`, `yesdelete:${v}`);
       break;
-    case 'yesdelete':
+    case 'yesdelete': {
       S.trainings = S.trainings.filter(t => t.id !== v);
       S.ratings = S.ratings.filter(r => r.trainingId !== v);
+      const existingTrIds = new Set(S.trainings.map(t => t.id));
+      for (const pr of S.problems) {
+        if (pr.firstTrainingId === v) {
+          const alt = (pr.history || [])
+            .map(line => (line.match(/\b(TR\d{4})\b/) || [])[1])
+            .find(id => id && id !== v && existingTrIds.has(id));
+          pr.firstTrainingId = alt || '';
+          pr.updatedAt = nowStamp();
+        }
+      }
+      for (const prep of S.prepared) {
+        if (prep.trainingId === v) {
+          prep.trainingId = '';
+          if (prep.status === 'Odehraný') prep.status = 'Naplánovaný';
+          prep.updatedAt = nowStamp();
+        }
+      }
       persist(true);
       goPage(3);
       toast(`Trénink ${v} smazán.`);
       break;
+    }
 
     // Journal tabs & Problems (PRxxxx)
     case 'tab':
@@ -1187,19 +1285,19 @@ function handleAction(cmd) {
     }
     case 'yesrestore':
       if (pendingBackup) {
-        const keepUrl = S.sync.url;
-        const keepToken = S.sync.token;
-        S = normalizeState(pendingBackup);
-        if (!S.sync.url) S.sync.url = keepUrl;
-        if (!S.sync.token) S.sync.token = keepToken;
-        pendingBackup = null;
-        persist(true);
-        goPage(0);
-        toast('Záloha byla obnovena.');
+        try {
+          S = restoreBackupState(pendingBackup, S.sync);
+          pendingBackup = null;
+          persist(true);
+          goPage(0);
+          toast('Záloha byla obnovena.');
+        } catch (err) {
+          toast(err.message || 'Zálohu se nepodařilo obnovit.');
+        }
       }
       break;
     case 'loadpilot':
-      confirmAsk('Načíst ukázková pilotní data (TR0001–TR0006, PR0001–PR0002, P0001)? Přepíše lokální historii.', 'yesloadpilot');
+      confirmAsk('Načíst ukázková pilotní data (TR0001–TR0006, PR0001–PR0002, P0001) jen lokálně? Nevymaže to Google Tabulku.', 'yesloadpilot');
       break;
     case 'yesloadpilot':
       S.prepared = structuredClone(PILOT_DATASET.prepared);
@@ -1208,13 +1306,15 @@ function handleAction(cmd) {
       S.problems = structuredClone(PILOT_DATASET.problems);
       S.sync.pendingReviews = [];
       S.sync.lastAutoSummary = [];
+      S.sync.baseSnapshot = null;
+      S.sync.localCleared = true;
       sortStateCollections(S);
       persist(false);
       goPage(0);
-      toast('Pilotní data načtena — připraveno pro test 20. prosince.');
+      toast('Pilotní data načtena lokálně.');
       break;
     case 'clearhistory':
-      confirmAsk('Vyčistit lokální tréninky, hodnocení, problémy a přípravy (profil, cíle a katalog zůstanou)?', 'yesclearhistory');
+      confirmAsk('Vyčistit jen lokální kopii historie v tomto zařízení? Záznamy v Google Tabulce zůstanou zachovány.', 'yesclearhistory');
       break;
     case 'yesclearhistory':
       S.prepared = [];
@@ -1223,9 +1323,12 @@ function handleAction(cmd) {
       S.problems = [];
       S.sync.pendingReviews = [];
       S.sync.lastAutoSummary = [];
+      S.sync.baseSnapshot = null;
+      S.sync.localCleared = true;
+      S.sync.dirty = false;
       persist(false);
       goPage(0);
-      toast('Historie vyčištěna.');
+      toast('Lokální historie vyčištěna (Google Tabulka zůstala nedotčena).');
       break;
   }
 }
@@ -1269,6 +1372,10 @@ document.addEventListener('input', e => {
   if (draftTraining) {
     if (t.id in trFieldMap) draftTraining[trFieldMap[t.id]] = t.value;
     if (d.r != null) draftTraining.ratings[Number(d.r)][d.k] = t.value;
+    if (d.actual != null) {
+      const found = draftTraining.played.find(b => b.i === Number(d.actual));
+      if (found) found.actual = t.value;
+    }
   }
   if (draftBlock) {
     if (t.id in blkFieldMap) draftBlock[blkFieldMap[t.id]] = t.value;
@@ -1301,6 +1408,15 @@ document.addEventListener('change', async e => {
   }
   if (t.id === 'lt' && t.value && draftTraining) {
     addTopicToDraft(t.value);
+    openDialog(renderTrainingEntryModal(S, draftTraining, afterSession));
+  }
+  if (t.dataset?.play != null && draftTraining && S.active) {
+    const idx = Number(t.dataset.play);
+    draftTraining.played = draftTraining.played.filter(b => b.i !== idx);
+    if (t.checked && S.active.list[idx]) {
+      draftTraining.played.push({ id: S.active.list[idx].id, i: idx, plan: S.active.list[idx].minutes, actual: '' });
+      draftTraining.played.sort((a, b) => a.i - b.i);
+    }
     openDialog(renderTrainingEntryModal(S, draftTraining, afterSession));
   }
   if (t.id === 'pr_addblk' && t.value && draftPrep) {

@@ -62,23 +62,23 @@ export function renderBlockEditorModal(S, draftBlock, isNew) {
         <label>ID bloku<input id="eb_id" value="${esc(draftBlock.id)}" ${isNew ? '' : 'readonly'} placeholder="Např. V-01"></label>
         <label>Plán / skupina<select id="eb_plan">${options(planKeys, draftBlock.plan, planLabels)}</select></label>
       </div>
-      <label>Název cvičení<input id="eb_name" value="${esc(draftBlock.name)}" placeholder="Např. Dva bekhendy do lokte"></label>
+      <label>Název cvičení<input id="eb_name" value="${esc(draftBlock.name)}" placeholder="Např. 2× FH, 2× BH nebo Dva bekhendy do lokte"></label>
       <div class="cols">
-        <label>Téma z katalogu<select id="eb_topic">${options(topicCodes, draftBlock.topicCode, topicLabels)}</select></label>
+        <label>Téma z katalogu (volitelné)<select id="eb_topic">${options(topicCodes, draftBlock.topicCode, topicLabels)}</select></label>
         <label>Priorita v plánu<select id="eb_prio">${options(['0', '1', '2', '3'], String(draftBlock.priority || 0), ['Bez priority', 'Priorita 1', 'Priorita 2', 'Priorita 3'])}</select></label>
       </div>
       <div class="cols3">
-        <label>Minuty (u stolu)<input id="eb_min" type="number" min="0" max="180" value="${esc(draftBlock.minutes || '')}" placeholder="0 = mimo stůl"></label>
+        <label>Minuty (u stolu)<input id="eb_min" type="number" min="0" max="180" value="${esc(draftBlock.minutes || '')}" placeholder="Volitelné"></label>
         <label>Rozsah (mimo stůl)<input id="eb_dose" value="${esc(draftBlock.dose || '')}" placeholder="Např. 3 × 8"></label>
         <label>Pauza<input id="eb_rest" value="${esc(draftBlock.rest || '')}" placeholder="Např. 60 s"></label>
       </div>
       <label>Zadání pro sparinga / provedení<textarea id="eb_hint" placeholder="Popiš průběh cvičení nebo zadání pro sparinga…">${esc(draftBlock.hint || '')}</textarea></label>
       <div class="split stack smallspace">
         <div class="between">
-          <h3>Schéma výměny na stole (volitelné)</h3>
+          <h3>Doplnit výměnu na stole (volitelné)</h3>
           ${btn('addroute', 'Přidat úder', 'mini', 'plus')}
         </div>
-        <p class="sm">Necháš-li prázdné, použije se výchozí schéma podle tématu. Zóny: z pohledu praváka vlevo BH, uprostřed tělo, vpravo FH.</p>
+        <p class="sm">Zápis jako <b>2× FH, 2× BH</b> v názvu se rozpozná jako pořadí tvých úderů. Teprve doplněním kroků níže se vykreslí celá výměna se šipkami sparinga a hráče.</p>
         ${route.map((step, i) => `<div class="card pad stack smallspace">
           <div class="route-editor-row">
             <select data-rt="${i}" data-rk="2" aria-label="Kdo hraje">${options(['0', '1'], String(step[2]), ['Sparing', 'Ty'])}</select>
@@ -241,8 +241,18 @@ export function renderTrainingEntryModal(S, draft, afterSession) {
         <label>Minuty<input id="lm" type="number" min="1" max="1440" inputmode="numeric" value="${esc(draft.minutes)}" placeholder="Např. 90"></label>
       </div>
       <div class="chips">${[30, 60, 90, 120].map(n => chip(`mins:${n}`, `${n} min`, Number(draft.minutes) === n)).join('')}</div>
+      ${active ? `<details><summary class="sm" style="cursor:pointer;font-weight:700">Odehraná cvičení (volitelné) · ${draft.played.length} z ${active.list.length}</summary>
+        <div class="stack smallspace" style="margin-top:8px">${active.list.map((b, i) => {
+          const checked = draft.played.some(x => x.i === i);
+          const actualVal = draft.played.find(x => x.i === i)?.actual ?? '';
+          return `<div>
+            <label class="check"><input type="checkbox" data-play="${i}" ${checked ? 'checked' : ''}>${esc(b.name)}${b.minutes ? ` · plán ${b.minutes} min` : ''}</label>
+            <label class="playedtime" ${checked ? '' : 'hidden'}>Skutečně (min)<input type="number" min="1" max="1440" placeholder="Volitelné" data-actual="${i}" value="${esc(actualVal)}"></label>
+          </div>`;
+        }).join('')}</div></details>` : ''}
       <div class="stack smallspace">
-        <h3>Témata a hodnocení (Hxxxx)</h3>
+        <h3>Témata a hodnocení</h3>
+        <div class="sm">Vyber jen to, co se skutečně trénovalo.</div>
         <div class="chips">${quickPicks.map(code => chip(`addtopic:${code}`, `${code} · ${getTopicName(S, code)}`, draft.ratings.some(r => r.topicCode === code))).join('')}</div>
         <select id="lt" aria-label="Přidat další téma"><option value="">+ Přidat další téma z katalogu…</option>${areas.map(ar =>
           `<optgroup label="${esc(ar)}">${options(
@@ -438,9 +448,13 @@ export function renderSettingsModal(S) {
           ${btn('testapi', 'Ověřit a uložit', 'btn primary', 'check')}
           ${btn('sync', 'Synchronizovat nyní', 'btn', 'sync', configured ? '' : 'disabled')}
         </div>
-        ${configured ? `<div class="between wraprow">
-          <span class="meta">Revize: ${S.sync.revision || 0}${S.sync.lastSyncAt ? ` · ${esc(S.sync.lastSyncAt)}` : ''}${S.sync.dirty ? ' · neodeslané změny' : ''}</span>
-          ${btn('copypair', 'Zkopírovat párovací odkaz pro telefon', 'link', 'link')}
+        ${configured ? `<div class="stack smallspace">
+          <div class="between wraprow">
+            <span class="meta">Revize: ${S.sync.revision || 0}${S.sync.lastSyncAt ? ` · ${esc(S.sync.lastSyncAt)}` : ''}${S.sync.dirty ? ' · neodeslané změny' : ''}</span>
+            ${btn('copypair', 'Zkopírovat párovací odkaz pro telefon', 'link', 'link')}
+          </div>
+          <p class="meta">Pozor: párovací odkaz obsahuje tvůj tajný klíč — pošli ho jen sobě a nikam ho nezveřejňuj.</p>
+          ${S.sync.lastUndoSnapshot ? btn('undosync', 'Vrátit poslední synchronizaci (nezměněná pole)', 'btn', 'reload') : ''}
         </div>` : ''}
       </div>
       <div class="stack smallspace split">
@@ -454,11 +468,12 @@ export function renderSettingsModal(S) {
           <label class="file btn">${icon('upload')} Obnovit JSON<input id="restore" type="file" accept=".json,application/json"></label>
         </div>
         <div class="cols">
-          ${btn('loadpilot', 'Načíst pilotní data (TR0001–TR0006)', 'btn', 'note')}
-          ${btn('clearhistory', 'Vyčistit historii (čistý start)', 'btn danger', 'close')}
+          ${btn('loadpilot', 'Načíst pilotní data (jen lokálně)', 'btn', 'note')}
+          ${btn('clearhistory', 'Vyčistit jen lokální kopii', 'btn danger', 'close')}
         </div>
+        <p class="meta">Vyčištění lokální kopie nemaže historii v Google Tabulce (při další synchronizaci se sloučí bez ztráty dat).</p>
       </div>
-      <div class="meta">SpinLab PWA · verze 2.0 (opatrnější poloautomat)</div>`,
+      <div class="meta">SpinLab PWA · verze 2.1 (3-cestné sloučení + opatrnější poloautomat)</div>`,
     foot: btn('close', 'Zavřít'),
   };
 }

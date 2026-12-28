@@ -5,13 +5,22 @@ import {
   DEFAULT_TOPICS,
   PILOT_DATASET,
 } from './default-data.js';
-import { nextPrefixedId, nowStamp, parsePercent } from './utils.js';
+import {
+  PARTS_OF_DAY,
+  PREP_STATUSES,
+  PROBLEM_STATUSES,
+  nextPrefixedId,
+  nowStamp,
+  parseDateString,
+  parsePercent,
+} from './utils.js';
 
 export const STORAGE_KEY = 'spinlab_v2_state';
 const LEGACY_KEY = 'spinlabLocal_5_1';
+const CUSTOM_PLAN_PREFIX = 'SESTAVA:';
 
 export function createEmptyState(withPilot = false) {
-  const base = {
+  return {
     version: 2,
     theme: 'light',
     currentPlan: 'T1',
@@ -31,14 +40,17 @@ export function createEmptyState(withPilot = false) {
       token: '',
       revision: 0,
       sheetName: '',
+      sheetId: '',
       lastSyncAt: '',
       dirty: false,
+      localCleared: false,
       volnaId: null,
+      baseSnapshot: null,
+      lastUndoSnapshot: null,
       lastAutoSummary: [],
       pendingReviews: [],
     },
   };
-  return base;
 }
 
 export function loadState() {
@@ -50,7 +62,6 @@ export function loadState() {
         return normalizeState(parsed);
       }
     }
-    // Check if user had data in prototype v0.1 (`SpinLab.html`)
     const legacyRaw = localStorage.getItem(LEGACY_KEY);
     if (legacyRaw) {
       const migrated = migrateLegacyState(JSON.parse(legacyRaw));
@@ -73,6 +84,9 @@ export function saveState(state, markDirty = false) {
 }
 
 export function normalizeState(s) {
+  if (s && s.version === 1) {
+    return migrateLegacyState(s) || createEmptyState(false);
+  }
   const fresh = createEmptyState(false);
   const out = {
     ...fresh,
@@ -95,14 +109,18 @@ export function normalizeState(s) {
   return out;
 }
 
-function migrateLegacyState(old) {
+export function migrateLegacyState(old) {
   if (!old || old.version !== 1) return null;
   const s = createEmptyState(false);
   s.theme = old.theme === 'dark' ? 'dark' : 'light';
   s.currentPlan = old.current || 'T1';
   s.marks = Array.isArray(old.marks) ? old.marks : [];
   s.customPlans = Array.isArray(old.custom)
-    ? old.custom.map(c => ({ id: c.id, name: c.name, list: c.list.map(x => ({ id: x.id, minutes: x.m })) }))
+    ? old.custom.map(c => ({
+        id: c.id,
+        name: c.name,
+        list: (c.list || []).map(x => ({ id: x.id, minutes: x.m ?? x.minutes ?? 0 })),
+      }))
     : [];
 
   const doneSet = new Set(Array.isArray(old.done) ? old.done : []);
@@ -111,13 +129,13 @@ function migrateLegacyState(old) {
     const trId = nextPrefixedId('TR', s.trainings.map(x => x.id));
     s.trainings.push({
       id: trId,
-      date: l.date,
+      date: l.date || '',
       partOfDay: '',
       plan: '',
       prepId: '',
       name: l.name || 'Trénink',
       minutes: Number(l.minutes) || 60,
-      share: l.share === '' ? '' : Number(l.share),
+      share: l.share === '' || l.share == null ? '' : Number(l.share),
       matches: l.matches || '',
       partner: l.partner || '',
       notes: l.notes || '',
@@ -131,7 +149,7 @@ function migrateLegacyState(old) {
       s.ratings.push({
         id: hId,
         trainingId: trId,
-        date: l.date,
+        date: l.date || '',
         topicCode: r.c || '',
         context: r.ctx || '',
         grade: r.grade === '' || r.grade == null ? '' : Number(r.grade),
@@ -148,7 +166,7 @@ function migrateLegacyState(old) {
         s.problems.push({
           id: prId,
           firstTrainingId: trId,
-          createdDate: l.date,
+          createdDate: l.date || '',
           topicCode: r.c || '',
           context: r.ctx || '',
           status: doneSet.has(legacyKey) ? 'Vyřešený' : 'Otevřený',
@@ -157,7 +175,7 @@ function migrateLegacyState(old) {
           cause: 'Zatím neznámá',
           drills: [],
           verification: '',
-          history: [`${l.date} (${trId}): ${r.problem}`],
+          history: [`${l.date || ''} (${trId}): ${r.problem}`],
           updatedAt: nowStamp(),
           source: 'Migrace',
         });
@@ -166,6 +184,46 @@ function migrateLegacyState(old) {
   }
   sortStateCollections(s);
   return s;
+}
+
+export function restoreBackupState(parsed, currentSync = {}) {
+  if (!parsed || (parsed.version !== 1 && parsed.version !== 2)) {
+    throw new Error('Neplatná verze zálohy SpinLab.');
+  }
+  const restored = parsed.version === 1 ? migrateLegacyState(parsed) : normalizeState(parsed);
+  if (!restored) throw new Error('Zálohu se nepodařilo převést.');
+  // Basic integrity cleanup: drop ratings referencing unknown training IDs? Keep them or ensure valid shape
+  if (!Array.isArray(restored.trainings) || !Array.isArray(restored.ratings)) {
+    throw new Error('Poškozená struktura zálohy.');
+  }
+  // Keep current live sync connection details intact and mark dirty for safe merge
+  restored.sync = {
+    ...restored.sync,
+    url: currentSync.url || restored.sync.url || '',
+    token: currentSync.token || restored.sync.token || '',
+    sheetName: currentSync.sheetName || restored.sync.sheetName || '',
+    sheetId: currentSync.sheetId || restored.sync.sheetId || '',
+    revision: currentSync.revision || 0,
+    baseSnapshot: null,
+    localCleared: false,
+    dirty: true,
+  };
+  sortStateCollections(restored);
+  return restored;
+}
+
+export function extractCanonicalSnapshot(s) {
+  return structuredClone({
+    profile: s.profile || [],
+    goals: s.goals || [],
+    topics: s.topics || [],
+    blocks: s.blocks || [],
+    customPlans: s.customPlans || [],
+    prepared: s.prepared || [],
+    trainings: s.trainings || [],
+    ratings: s.ratings || [],
+    problems: s.problems || [],
+  });
 }
 
 export function sortStateCollections(s) {
@@ -198,6 +256,84 @@ export function allocateId(state, prefix) {
   return nextPrefixedId(prefix, list, floor);
 }
 
+// ---------- Canonical Content Hashing (matches Code.gs 1:1) ----------
+
+function normPctStr(raw) {
+  const s = String(raw ?? '').replace(/\s/g, '').replace(',', '.');
+  if (s === '') return '';
+  if (s.endsWith('%')) {
+    const n = Number(s.slice(0, -1));
+    return Number.isNaN(n) ? s : `${Math.round(n)}%`;
+  }
+  const n = Number(s);
+  if (Number.isNaN(n)) return s;
+  if (n >= 0 && n <= 1) return `${Math.round(n * 100)}%`;
+  return `${Math.round(n)}%`;
+}
+
+export function fnvHash(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+  }
+  return h.toString(36);
+}
+
+export function hashSheetRecord(tableKey, r) {
+  let tuple = [];
+  if (tableKey === 'profil') {
+    tuple = [r.Klíč, r.Kategorie, r.Položka, r.Hodnota, r.Poznámka];
+  } else if (tableKey === 'cile') {
+    tuple = [r.ID, r.Priorita, r.Dlouhodobý_cíl, r.Související_kódy, r.Ukazatel_pokroku, r.Aktivní];
+  } else if (tableKey === 'katalog') {
+    tuple = [r.Kód, r.Oblast, r.Téma, r.Kdy_vybrat, r.Otázka_k_hodnocení, r.Aktivní];
+  } else if (tableKey === 'plany') {
+    tuple = [
+      r.ID_bloku, r.Plán, r.Název_plánu, r.Pořadí, r.Cvičení,
+      r.Kód_tématu, r.Priorita, r.Minuty, r.Rozsah, r.Pauza,
+      r.Zadání, r.Schéma_JSON, r.Vlastní, r.Aktivní,
+    ];
+  } else if (tableKey === 'priprava') {
+    tuple = [
+      r.ID, r.Datum, r.Část_dne, r.Stav, r.Název,
+      r.ID_bloků, r.Minuty, r.Kód_tématu, r.Vazba_problém,
+      r.Zadání_sparing, r.Zdroj, r.ID_tréninku,
+    ];
+  } else if (tableKey === 'treninky') {
+    tuple = [
+      r.ID, r.Datum, r.Část_dne, r.Plán, r.ID_přípravy,
+      r.Název, r.Minuty, normPctStr(r.Pro_sparinga), r.Zápasy, r.Sparing,
+      r.Poznámka, r.Odehrané_bloky_JSON || '[]', r.Pokusy_JSON || '[]', r.Zdroj,
+    ];
+  } else if (tableKey === 'hodnoceni') {
+    tuple = [
+      r.ID, r.ID_tréninku, r.Datum, r.Kód_tématu,
+      r.Situace, r.Známka, r.Podání_délka, r.Můj_potah,
+      r.Způsob_příjmu, r.Pozorování, r.Zdroj,
+    ];
+  } else if (tableKey === 'problemy') {
+    tuple = [
+      r.ID, r.První_trénink, r.Datum_vzniku, r.Kód_tématu, r.Situace,
+      r.Stav, r.Zjištění, r.Upřesnění, r.Příčina,
+      r.Doporučené_cvičení, r.Ověření, r.Vývoj, r.Zdroj,
+    ];
+  }
+  return fnvHash(tuple.map(v => String(v ?? '').trim()).join('\u001f'));
+}
+
+export function computePayloadHashes(payload) {
+  const map = {};
+  for (const tk of ['profil', 'cile', 'katalog', 'plany', 'priprava', 'treninky', 'hodnoceni', 'problemy']) {
+    for (const r of payload[tk] || []) {
+      const id = String(tk === 'profil' ? r.Klíč : tk === 'katalog' ? r.Kód : tk === 'plany' ? r.ID_bloku : r.ID || '').trim();
+      if (!id) continue;
+      map[`${tk}:${id}`] = hashSheetRecord(tk, r);
+    }
+  }
+  return map;
+}
+
 // ---------- Sheet Serialization (PWA <-> Google Apps Script) ----------
 
 function safeJsonParse(str, fallback) {
@@ -210,6 +346,42 @@ function safeJsonParse(str, fallback) {
 }
 
 export function stateToSheetPayload(s) {
+  const blockRows = s.blocks.map(b => ({
+    ID_bloku: b.id,
+    Plán: b.plan,
+    Název_plánu: b.planName || b.plan,
+    Pořadí: b.order || '',
+    Cvičení: b.name,
+    Kód_tématu: b.topicCode || '',
+    Priorita: b.priority || '',
+    Minuty: b.minutes ? Number(b.minutes) : '',
+    Rozsah: b.dose || '',
+    Pauza: b.rest || '',
+    Zadání: b.hint || '',
+    Schéma_JSON: b.route && b.route.length ? JSON.stringify(b.route) : '',
+    Vlastní: b.custom ? 'Ano' : 'Ne',
+    Aktivní: b.active === false ? 'Ne' : 'Ano',
+  }));
+
+  const customPlanRows = (s.customPlans || []).flatMap(cp =>
+    (cp.list || []).map((item, idx) => ({
+      ID_bloku: `${cp.id}#${idx + 1}`,
+      Plán: `${CUSTOM_PLAN_PREFIX}${cp.id}`,
+      Název_plánu: cp.name || cp.id,
+      Pořadí: idx + 1,
+      Cvičení: item.id,
+      Kód_tématu: '',
+      Priorita: '',
+      Minuty: item.minutes ? Number(item.minutes) : '',
+      Rozsah: '',
+      Pauza: '',
+      Zadání: '',
+      Schéma_JSON: JSON.stringify({ blockId: item.id, minutes: Number(item.minutes) || 0 }),
+      Vlastní: 'Ano',
+      Aktivní: 'Ano',
+    }))
+  );
+
   return {
     profil: s.profile.map(p => ({
       Klíč: p.key,
@@ -236,22 +408,7 @@ export function stateToSheetPayload(s) {
       Otázka_k_hodnocení: t.question || '',
       Aktivní: t.active === false ? 'Ne' : 'Ano',
     })),
-    plany: s.blocks.map(b => ({
-      ID_bloku: b.id,
-      Plán: b.plan,
-      Název_plánu: b.planName || b.plan,
-      Pořadí: b.order || '',
-      Cvičení: b.name,
-      Kód_tématu: b.topicCode || '',
-      Priorita: b.priority || '',
-      Minuty: b.minutes ? Number(b.minutes) : '',
-      Rozsah: b.dose || '',
-      Pauza: b.rest || '',
-      Zadání: b.hint || '',
-      Schéma_JSON: b.route && b.route.length ? JSON.stringify(b.route) : '',
-      Vlastní: b.custom ? 'Ano' : 'Ne',
-      Aktivní: b.active === false ? 'Ne' : 'Ano',
-    })),
+    plany: [...blockRows, ...customPlanRows],
     priprava: s.prepared.map(p => ({
       ID: p.id,
       Datum: p.date || '',
@@ -318,6 +475,120 @@ export function stateToSheetPayload(s) {
   };
 }
 
+/**
+ * Validates canonical rows pulled directly from Google Sheets (e.g. manual cell edits).
+ * Returns { issues: [...], sanitizedPayload }.
+ */
+export function validateCanonicalPayload(payload) {
+  const issues = [];
+  const d = structuredClone(payload || {});
+
+  if (Array.isArray(d.hodnoceni)) {
+    for (const r of d.hodnoceni) {
+      if (r.Známka !== '' && r.Známka != null) {
+        const raw = String(r.Známka).trim();
+        if (!/^[1-5]$/.test(raw)) {
+          issues.push({
+            sheet: 'Hodnocení',
+            id: r.ID || '?',
+            field: 'Známka',
+            rawValue: raw,
+            message: `Hodnocení ${r.ID || '?'} v listu Hodnocení má neplatnou známku „${raw}“ (povoleno jen 1 až 5).`,
+          });
+          r.Známka = '';
+        }
+      }
+      if (r.Situace && !['Cvičení', 'Zápas'].includes(r.Situace)) {
+        issues.push({
+          sheet: 'Hodnocení',
+          id: r.ID || '?',
+          field: 'Situace',
+          rawValue: r.Situace,
+          message: `Hodnocení ${r.ID || '?'} má neplatnou situaci „${r.Situace}“.`,
+        });
+        r.Situace = '';
+      }
+    }
+  }
+
+  if (Array.isArray(d.treninky)) {
+    for (const r of d.treninky) {
+      if (r.Datum && parseDateString(r.Datum) === null) {
+        issues.push({
+          sheet: 'Tréninky',
+          id: r.ID || '?',
+          field: 'Datum',
+          rawValue: r.Datum,
+          message: `Trénink ${r.ID || '?'} má neplatné datum „${r.Datum}“.`,
+        });
+      }
+      if (r.Minuty !== '' && r.Minuty != null) {
+        const m = Number(r.Minuty);
+        if (!Number.isInteger(m) || m < 1 || m > 1440) {
+          issues.push({
+            sheet: 'Tréninky',
+            id: r.ID || '?',
+            field: 'Minuty',
+            rawValue: String(r.Minuty),
+            message: `Trénink ${r.ID || '?'} má neplatnou délku „${r.Minuty}“.`,
+          });
+        }
+      }
+      if (r.Pro_sparinga !== '' && r.Pro_sparinga != null && Number.isNaN(parsePercent(r.Pro_sparinga))) {
+        issues.push({
+          sheet: 'Tréninky',
+          id: r.ID || '?',
+          field: 'Pro_sparinga',
+          rawValue: String(r.Pro_sparinga),
+          message: `Trénink ${r.ID || '?'} má neplatný podíl pro sparinga „${r.Pro_sparinga}“.`,
+        });
+        r.Pro_sparinga = '';
+      }
+      if (r.Část_dne && !PARTS_OF_DAY.includes(r.Část_dne)) {
+        issues.push({
+          sheet: 'Tréninky',
+          id: r.ID || '?',
+          field: 'Část_dne',
+          rawValue: r.Část_dne,
+          message: `Trénink ${r.ID || '?'} má neplatnou část dne „${r.Část_dne}“.`,
+        });
+      }
+    }
+  }
+
+  if (Array.isArray(d.problemy)) {
+    for (const r of d.problemy) {
+      if (r.Stav && !PROBLEM_STATUSES.includes(r.Stav)) {
+        issues.push({
+          sheet: 'Problémy',
+          id: r.ID || '?',
+          field: 'Stav',
+          rawValue: r.Stav,
+          message: `Problém ${r.ID || '?'} má neplatný stav „${r.Stav}“.`,
+        });
+        r.Stav = 'Otevřený';
+      }
+    }
+  }
+
+  if (Array.isArray(d.priprava)) {
+    for (const r of d.priprava) {
+      if (r.Stav && !PREP_STATUSES.includes(r.Stav)) {
+        issues.push({
+          sheet: 'Příprava',
+          id: r.ID || '?',
+          field: 'Stav',
+          rawValue: r.Stav,
+          message: `Příprava ${r.ID || '?'} má neplatný stav „${r.Stav}“.`,
+        });
+        r.Stav = 'Naplánovaný';
+      }
+    }
+  }
+
+  return { issues, sanitizedPayload: d };
+}
+
 export function sheetPayloadToState(payload, currentState) {
   const next = structuredClone(currentState);
   const d = payload || {};
@@ -357,21 +628,45 @@ export function sheetPayloadToState(payload, currentState) {
   }
 
   if (Array.isArray(d.plany) && d.plany.length) {
-    next.blocks = d.plany.map(r => ({
-      id: r.ID_bloku || '',
-      plan: r.Plán || 'VLASTNI',
-      planName: r.Název_plánu || r.Plán || 'Vlastní',
-      order: Number(r.Pořadí) || 0,
-      name: r.Cvičení || r.ID_bloku || '',
-      topicCode: r.Kód_tématu || '',
-      priority: Number(r.Priorita) || 0,
-      minutes: Number(r.Minuty) || 0,
-      dose: r.Rozsah || '',
-      rest: r.Pauza || '',
-      hint: r.Zadání || '',
-      route: safeJsonParse(r.Schéma_JSON, null),
-      custom: r.Vlastní === 'Ano',
-      active: r.Aktivní !== 'Ne',
+    const regularBlocks = [];
+    const customMap = new Map();
+    for (const r of d.plany) {
+      const planCode = String(r.Plán || '');
+      if (planCode.startsWith(CUSTOM_PLAN_PREFIX)) {
+        const cpId = planCode.slice(CUSTOM_PLAN_PREFIX.length);
+        if (!customMap.has(cpId)) {
+          customMap.set(cpId, { id: cpId, name: r.Název_plánu || cpId, items: [] });
+        }
+        const meta = safeJsonParse(r.Schéma_JSON, null);
+        customMap.get(cpId).items.push({
+          order: Number(r.Pořadí) || 999,
+          id: meta?.blockId || r.Cvičení || '',
+          minutes: meta?.minutes != null ? Number(meta.minutes) : (Number(r.Minuty) || 0),
+        });
+      } else {
+        regularBlocks.push({
+          id: r.ID_bloku || '',
+          plan: planCode || 'VLASTNI',
+          planName: r.Název_plánu || planCode || 'Vlastní',
+          order: Number(r.Pořadí) || 0,
+          name: r.Cvičení || r.ID_bloku || '',
+          topicCode: r.Kód_tématu || '',
+          priority: Number(r.Priorita) || 0,
+          minutes: Number(r.Minuty) || 0,
+          dose: r.Rozsah || '',
+          rest: r.Pauza || '',
+          hint: r.Zadání || '',
+          route: safeJsonParse(r.Schéma_JSON, null),
+          custom: r.Vlastní === 'Ano',
+          active: r.Aktivní !== 'Ne',
+        });
+      }
+    }
+    if (regularBlocks.length) next.blocks = regularBlocks;
+    next.customPlans = [...customMap.values()].map(cp => ({
+      id: cp.id,
+      name: cp.name,
+      list: cp.items.sort((a, b) => a.order - b.order).map(({ id, minutes }) => ({ id, minutes })),
     }));
   }
 
