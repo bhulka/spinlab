@@ -1,0 +1,457 @@
+import {
+  DEFAULT_BLOCKS,
+  DEFAULT_GOALS,
+  DEFAULT_PROFILE,
+  DEFAULT_TOPICS,
+  PILOT_DATASET,
+} from './default-data.js';
+import { nextPrefixedId, nowStamp, parsePercent } from './utils.js';
+
+export const STORAGE_KEY = 'spinlab_v2_state';
+const LEGACY_KEY = 'spinlabLocal_5_1';
+
+export function createEmptyState(withPilot = false) {
+  const base = {
+    version: 2,
+    theme: 'light',
+    currentPlan: 'T1',
+    marks: [],
+    active: null,
+    profile: structuredClone(DEFAULT_PROFILE),
+    goals: structuredClone(DEFAULT_GOALS),
+    topics: structuredClone(DEFAULT_TOPICS),
+    blocks: structuredClone(DEFAULT_BLOCKS),
+    customPlans: [],
+    prepared: withPilot ? structuredClone(PILOT_DATASET.prepared) : [],
+    trainings: withPilot ? structuredClone(PILOT_DATASET.trainings) : [],
+    ratings: withPilot ? structuredClone(PILOT_DATASET.ratings) : [],
+    problems: withPilot ? structuredClone(PILOT_DATASET.problems) : [],
+    sync: {
+      url: '',
+      token: '',
+      revision: 0,
+      sheetName: '',
+      lastSyncAt: '',
+      dirty: false,
+      volnaId: null,
+      lastAutoSummary: [],
+      pendingReviews: [],
+    },
+  };
+  return base;
+}
+
+export function loadState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.version === 2) {
+        return normalizeState(parsed);
+      }
+    }
+    // Check if user had data in prototype v0.1 (`SpinLab.html`)
+    const legacyRaw = localStorage.getItem(LEGACY_KEY);
+    if (legacyRaw) {
+      const migrated = migrateLegacyState(JSON.parse(legacyRaw));
+      if (migrated) return migrated;
+    }
+  } catch {
+    // Fallback below
+  }
+  return createEmptyState(false);
+}
+
+export function saveState(state, markDirty = false) {
+  if (markDirty && state.sync) state.sync.dirty = true;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeState(s) {
+  const fresh = createEmptyState(false);
+  const out = {
+    ...fresh,
+    ...s,
+    version: 2,
+    profile: Array.isArray(s.profile) && s.profile.length ? s.profile : fresh.profile,
+    goals: Array.isArray(s.goals) && s.goals.length ? s.goals : fresh.goals,
+    topics: Array.isArray(s.topics) && s.topics.length ? s.topics : fresh.topics,
+    blocks: Array.isArray(s.blocks) && s.blocks.length ? s.blocks : fresh.blocks,
+    customPlans: Array.isArray(s.customPlans) ? s.customPlans : [],
+    prepared: Array.isArray(s.prepared) ? s.prepared : [],
+    trainings: Array.isArray(s.trainings) ? s.trainings : [],
+    ratings: Array.isArray(s.ratings) ? s.ratings : [],
+    problems: Array.isArray(s.problems) ? s.problems : [],
+    marks: Array.isArray(s.marks) ? s.marks : [],
+    sync: { ...fresh.sync, ...(s.sync || {}) },
+  };
+  if (!Array.isArray(out.sync.pendingReviews)) out.sync.pendingReviews = [];
+  if (!Array.isArray(out.sync.lastAutoSummary)) out.sync.lastAutoSummary = [];
+  return out;
+}
+
+function migrateLegacyState(old) {
+  if (!old || old.version !== 1) return null;
+  const s = createEmptyState(false);
+  s.theme = old.theme === 'dark' ? 'dark' : 'light';
+  s.currentPlan = old.current || 'T1';
+  s.marks = Array.isArray(old.marks) ? old.marks : [];
+  s.customPlans = Array.isArray(old.custom)
+    ? old.custom.map(c => ({ id: c.id, name: c.name, list: c.list.map(x => ({ id: x.id, minutes: x.m })) }))
+    : [];
+
+  const doneSet = new Set(Array.isArray(old.done) ? old.done : []);
+  const logs = Array.isArray(old.logs) ? [...old.logs].reverse() : [];
+  for (const l of logs) {
+    const trId = nextPrefixedId('TR', s.trainings.map(x => x.id));
+    s.trainings.push({
+      id: trId,
+      date: l.date,
+      partOfDay: '',
+      plan: '',
+      prepId: '',
+      name: l.name || 'Trénink',
+      minutes: Number(l.minutes) || 60,
+      share: l.share === '' ? '' : Number(l.share),
+      matches: l.matches || '',
+      partner: l.partner || '',
+      notes: l.notes || '',
+      played: Array.isArray(l.played) ? l.played : [],
+      counts: Array.isArray(l.counts) ? l.counts : [],
+      source: 'Migrace',
+      updatedAt: nowStamp(),
+    });
+    for (const r of l.ratings || []) {
+      const hId = nextPrefixedId('H', s.ratings.map(x => x.id));
+      s.ratings.push({
+        id: hId,
+        trainingId: trId,
+        date: l.date,
+        topicCode: r.c || '',
+        context: r.ctx || '',
+        grade: r.grade === '' || r.grade == null ? '' : Number(r.grade),
+        serveLength: r.length || '',
+        rubber: r.rubber || '',
+        receiveKind: r.kind || '',
+        note: r.note || '',
+        source: 'Migrace',
+        updatedAt: nowStamp(),
+      });
+      if (r.problem) {
+        const legacyKey = [l.id, r.c, r.ctx, r.problem].join('|');
+        const prId = nextPrefixedId('PR', s.problems.map(x => x.id));
+        s.problems.push({
+          id: prId,
+          firstTrainingId: trId,
+          createdDate: l.date,
+          topicCode: r.c || '',
+          context: r.ctx || '',
+          status: doneSet.has(legacyKey) ? 'Vyřešený' : 'Otevřený',
+          finding: r.problem,
+          detail: '',
+          cause: 'Zatím neznámá',
+          drills: [],
+          verification: '',
+          history: [`${l.date} (${trId}): ${r.problem}`],
+          updatedAt: nowStamp(),
+          source: 'Migrace',
+        });
+      }
+    }
+  }
+  sortStateCollections(s);
+  return s;
+}
+
+export function sortStateCollections(s) {
+  const partRank = { Večer: 4, Odpoledne: 3, Dopoledne: 2, Ráno: 1, '': 0 };
+  s.trainings.sort((a, b) =>
+    (b.date || '').localeCompare(a.date || '') ||
+    (partRank[b.partOfDay || ''] || 0) - (partRank[a.partOfDay || ''] || 0) ||
+    (b.id || '').localeCompare(a.id || '')
+  );
+  s.prepared.sort((a, b) => {
+    const rank = { Naplánovaný: 0, Odehraný: 1, Zrušený: 2 };
+    return (rank[a.status] ?? 9) - (rank[b.status] ?? 9) ||
+      (a.date || '').localeCompare(b.date || '') ||
+      (a.id || '').localeCompare(b.id || '');
+  });
+  s.problems.sort((a, b) => {
+    const rank = { Otevřený: 0, 'Řeší se': 1, Vyřešený: 2 };
+    return (rank[a.status] ?? 9) - (rank[b.status] ?? 9) ||
+      (b.updatedAt || '').localeCompare(a.updatedAt || '');
+  });
+}
+
+export function allocateId(state, prefix) {
+  const floor = state.sync?.volnaId?.max?.[prefix] || 0;
+  let list = [];
+  if (prefix === 'P') list = state.prepared.map(x => x.id);
+  else if (prefix === 'TR') list = state.trainings.map(x => x.id);
+  else if (prefix === 'H') list = state.ratings.map(x => x.id);
+  else if (prefix === 'PR') list = state.problems.map(x => x.id);
+  return nextPrefixedId(prefix, list, floor);
+}
+
+// ---------- Sheet Serialization (PWA <-> Google Apps Script) ----------
+
+function safeJsonParse(str, fallback) {
+  if (!str) return fallback;
+  try {
+    return JSON.parse(str);
+  } catch {
+    return fallback;
+  }
+}
+
+export function stateToSheetPayload(s) {
+  return {
+    profil: s.profile.map(p => ({
+      Klíč: p.key,
+      Kategorie: p.category,
+      Položka: p.label,
+      Hodnota: p.value,
+      Poznámka: p.note || '',
+      Upraveno: p.updatedAt || nowStamp(),
+    })),
+    cile: s.goals.map(g => ({
+      ID: g.id,
+      Priorita: g.priority || 'Neurčena',
+      Dlouhodobý_cíl: g.title,
+      Související_kódy: Array.isArray(g.codes) ? g.codes.join(', ') : (g.codes || ''),
+      Ukazatel_pokroku: g.metric || '',
+      Aktivní: g.active === false ? 'Ne' : 'Ano',
+      Upraveno: g.updatedAt || nowStamp(),
+    })),
+    katalog: s.topics.map(t => ({
+      Kód: t.code,
+      Oblast: t.area,
+      Téma: t.name,
+      Kdy_vybrat: t.desc || '',
+      Otázka_k_hodnocení: t.question || '',
+      Aktivní: t.active === false ? 'Ne' : 'Ano',
+    })),
+    plany: s.blocks.map(b => ({
+      ID_bloku: b.id,
+      Plán: b.plan,
+      Název_plánu: b.planName || b.plan,
+      Pořadí: b.order || '',
+      Cvičení: b.name,
+      Kód_tématu: b.topicCode || '',
+      Priorita: b.priority || '',
+      Minuty: b.minutes ? Number(b.minutes) : '',
+      Rozsah: b.dose || '',
+      Pauza: b.rest || '',
+      Zadání: b.hint || '',
+      Schéma_JSON: b.route && b.route.length ? JSON.stringify(b.route) : '',
+      Vlastní: b.custom ? 'Ano' : 'Ne',
+      Aktivní: b.active === false ? 'Ne' : 'Ano',
+    })),
+    priprava: s.prepared.map(p => ({
+      ID: p.id,
+      Datum: p.date || '',
+      Část_dne: p.partOfDay || '',
+      Stav: p.status || 'Naplánovaný',
+      Název: p.name || '',
+      ID_bloků: Array.isArray(p.blockIds) ? p.blockIds.join(', ') : (p.blockIds || ''),
+      Minuty: p.minutes ? Number(p.minutes) : '',
+      Kód_tématu: p.topicCode || '',
+      Vazba_problém: p.problemId || '',
+      Zadání_sparing: p.sparringHint || '',
+      Zdroj: p.source || 'Aplikace',
+      ID_tréninku: p.trainingId || '',
+      Upraveno: p.updatedAt || nowStamp(),
+    })),
+    treninky: s.trainings.map(t => ({
+      ID: t.id,
+      Datum: t.date || '',
+      Část_dne: t.partOfDay || '',
+      Plán: t.plan || '',
+      ID_přípravy: t.prepId || '',
+      Název: t.name || '',
+      Minuty: Number(t.minutes) || '',
+      Pro_sparinga: t.share === '' || t.share == null ? '' : `${t.share}%`,
+      Zápasy: t.matches || '',
+      Sparing: t.partner || '',
+      Poznámka: t.notes || '',
+      Odehrané_bloky_JSON: JSON.stringify(t.played || []),
+      Pokusy_JSON: JSON.stringify(t.counts || []),
+      Zdroj: t.source || 'Aplikace',
+      Upraveno: t.updatedAt || nowStamp(),
+    })),
+    hodnoceni: s.ratings.map(r => ({
+      ID: r.id,
+      ID_tréninku: r.trainingId || '',
+      Datum: r.date || '',
+      Kód_tématu: r.topicCode || '',
+      Téma: '',
+      Situace: r.context || '',
+      Známka: r.grade === '' || r.grade == null ? '' : Number(r.grade),
+      Podání_délka: r.serveLength || '',
+      Můj_potah: r.rubber || '',
+      Způsob_příjmu: r.receiveKind || '',
+      Pozorování: r.note || '',
+      Zdroj: r.source || 'Aplikace',
+      Upraveno: r.updatedAt || nowStamp(),
+    })),
+    problemy: s.problems.map(pr => ({
+      ID: pr.id,
+      První_trénink: pr.firstTrainingId || '',
+      Datum_vzniku: pr.createdDate || '',
+      Kód_tématu: pr.topicCode || '',
+      Situace: pr.context || '',
+      Stav: pr.status || 'Otevřený',
+      Zjištění: pr.finding || '',
+      Upřesnění: pr.detail || '',
+      Příčina: pr.cause || 'Zatím neznámá',
+      Doporučené_cvičení: Array.isArray(pr.drills) ? pr.drills.join(', ') : (pr.drills || ''),
+      Ověření: pr.verification || '',
+      Vývoj: Array.isArray(pr.history) ? pr.history.join('\n') : (pr.history || ''),
+      Poslední_změna: pr.updatedAt || nowStamp(),
+      Zdroj: pr.source || 'Aplikace',
+    })),
+  };
+}
+
+export function sheetPayloadToState(payload, currentState) {
+  const next = structuredClone(currentState);
+  const d = payload || {};
+
+  if (Array.isArray(d.profil) && d.profil.length) {
+    next.profile = d.profil.map(r => ({
+      key: r.Klíč || '',
+      category: r.Kategorie || 'Poznámka',
+      label: r.Položka || '',
+      value: r.Hodnota || '',
+      note: r.Poznámka || '',
+      updatedAt: r.Upraveno || '',
+    }));
+  }
+
+  if (Array.isArray(d.cile) && d.cile.length) {
+    next.goals = d.cile.map(r => ({
+      id: r.ID || '',
+      priority: r.Priorita || 'Neurčena',
+      title: r.Dlouhodobý_cíl || '',
+      codes: String(r.Související_kódy || '').split(/[,;]+/).map(x => x.trim()).filter(Boolean),
+      metric: r.Ukazatel_pokroku || '',
+      active: r.Aktivní !== 'Ne',
+      updatedAt: r.Upraveno || '',
+    }));
+  }
+
+  if (Array.isArray(d.katalog) && d.katalog.length) {
+    next.topics = d.katalog.map(r => ({
+      code: r.Kód || '',
+      area: r.Oblast || 'Ostatní',
+      name: r.Téma || r.Kód || '',
+      desc: r.Kdy_vybrat || '',
+      question: r.Otázka_k_hodnocení || '',
+      active: r.Aktivní !== 'Ne',
+    }));
+  }
+
+  if (Array.isArray(d.plany) && d.plany.length) {
+    next.blocks = d.plany.map(r => ({
+      id: r.ID_bloku || '',
+      plan: r.Plán || 'VLASTNI',
+      planName: r.Název_plánu || r.Plán || 'Vlastní',
+      order: Number(r.Pořadí) || 0,
+      name: r.Cvičení || r.ID_bloku || '',
+      topicCode: r.Kód_tématu || '',
+      priority: Number(r.Priorita) || 0,
+      minutes: Number(r.Minuty) || 0,
+      dose: r.Rozsah || '',
+      rest: r.Pauza || '',
+      hint: r.Zadání || '',
+      route: safeJsonParse(r.Schéma_JSON, null),
+      custom: r.Vlastní === 'Ano',
+      active: r.Aktivní !== 'Ne',
+    }));
+  }
+
+  if (Array.isArray(d.priprava)) {
+    next.prepared = d.priprava.map(r => ({
+      id: r.ID || '',
+      date: r.Datum || '',
+      partOfDay: r.Část_dne || '',
+      status: r.Stav || 'Naplánovaný',
+      name: r.Název || '',
+      blockIds: String(r.ID_bloků || '').split(/[,;]+/).map(x => x.trim()).filter(Boolean),
+      minutes: Number(r.Minuty) || 0,
+      topicCode: r.Kód_tématu || '',
+      problemId: r.Vazba_problém || '',
+      sparringHint: r.Zadání_sparing || '',
+      source: r.Zdroj || 'Tabulka',
+      trainingId: r.ID_tréninku || '',
+      updatedAt: r.Upraveno || '',
+    }));
+  }
+
+  if (Array.isArray(d.treninky)) {
+    next.trainings = d.treninky.map(r => {
+      const shareParsed = parsePercent(r.Pro_sparinga);
+      return {
+        id: r.ID || '',
+        date: r.Datum || '',
+        partOfDay: r.Část_dne || '',
+        plan: r.Plán || '',
+        prepId: r.ID_přípravy || '',
+        name: r.Název || 'Trénink',
+        minutes: Number(r.Minuty) || 0,
+        share: Number.isNaN(shareParsed) ? '' : shareParsed,
+        matches: r.Zápasy || '',
+        partner: r.Sparing || '',
+        notes: r.Poznámka || '',
+        played: safeJsonParse(r.Odehrané_bloky_JSON, []),
+        counts: safeJsonParse(r.Pokusy_JSON, []),
+        source: r.Zdroj || 'Tabulka',
+        updatedAt: r.Upraveno || '',
+      };
+    });
+  }
+
+  if (Array.isArray(d.hodnoceni)) {
+    next.ratings = d.hodnoceni.map(r => ({
+      id: r.ID || '',
+      trainingId: r.ID_tréninku || '',
+      date: r.Datum || '',
+      topicCode: r.Kód_tématu || '',
+      context: r.Situace || '',
+      grade: r.Známka === '' || r.Známka == null ? '' : Number(r.Známka),
+      serveLength: r.Podání_délka || '',
+      rubber: r.Můj_potah || '',
+      receiveKind: r.Způsob_příjmu || '',
+      note: r.Pozorování || '',
+      source: r.Zdroj || 'Tabulka',
+      updatedAt: r.Upraveno || '',
+    }));
+  }
+
+  if (Array.isArray(d.problemy)) {
+    next.problems = d.problemy.map(r => ({
+      id: r.ID || '',
+      firstTrainingId: r.První_trénink || '',
+      createdDate: r.Datum_vzniku || '',
+      topicCode: r.Kód_tématu || '',
+      context: r.Situace || '',
+      status: r.Stav || 'Otevřený',
+      finding: r.Zjištění || '',
+      detail: r.Upřesnění || '',
+      cause: r.Příčina || 'Zatím neznámá',
+      drills: String(r.Doporučené_cvičení || '').split(/[,;]+/).map(x => x.trim()).filter(Boolean),
+      verification: r.Ověření || '',
+      history: String(r.Vývoj || '').split(/\r?\n/).map(x => x.trim()).filter(Boolean),
+      updatedAt: r.Poslední_změna || '',
+      source: r.Zdroj || 'Tabulka',
+    }));
+  }
+
+  sortStateCollections(next);
+  return next;
+}

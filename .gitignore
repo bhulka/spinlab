@@ -1,0 +1,15 @@
+# Původní pilotní soubory zůstávají jen lokálně
+SpinLab.html
+SpinLab_Pilot.xlsx
+
+# Vygenerované Excel sešity obsahující lokální data (v repozitáři zůstává generátor)
+# Poznámka: pokud chceš sešity sdílet i přes GitHub, smaž následující řádek
+sheets/*.xlsx
+
+# Systémové a dočasné soubory
+.DS_Store
+Thumbs.db
+*.log
+__pycache__/
+*.pyc
+.vscode/
