@@ -188,7 +188,7 @@ test('Code.gs coach endpoint enforces secret API key privacy, sends x-goog-api-k
   const s = online(ready());
   const pingRaw = JSON.parse(api.ctx.doPost({ postData: { contents: JSON.stringify({ token: 'mock', action: 'ping' }) } }));
   assert.equal(pingRaw.coachEnabled, true);
-  assert.equal(pingRaw.coachModel, 'gemini-2.5-flash');
+  assert.equal(pingRaw.coachModel, 'gemini-3.5-flash-lite');
   assert.ok(!JSON.stringify(pingRaw).includes('AIzaTestSecretKey123'), 'API key must NEVER leak in ping');
 
   const res = await askCoach(s, {

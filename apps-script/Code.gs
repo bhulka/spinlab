@@ -19,7 +19,7 @@ const PROP_HASH_PREFIX = 'SPINLAB_HASH_';
 const PROP_OP_LOG = 'SPINLAB_OP_LOG';
 const PROP_GEMINI_KEY = 'SPINLAB_GEMINI_API_KEY';
 const PROP_GEMINI_MODEL = 'SPINLAB_GEMINI_MODEL';
-const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 const CALC_MAX_ROWS = 601;
 
 const SHEETS = {
@@ -166,7 +166,7 @@ function nastavitGeminiModel() {
   const cur = props.getProperty(PROP_GEMINI_MODEL) || DEFAULT_GEMINI_MODEL;
   const res = ui.prompt(
     'SpinLab · Model Gemini',
-    'Aktuální model: ' + cur + '\nDoporučený: gemini-2.5-flash (případně gemini-2.5-flash-lite nebo gemini-2.5-pro):',
+    'Aktuální model: ' + cur + '\nDoporučený: gemini-3.5-flash-lite (případně jiný aktuální model z Google AI Studio):',
     ui.ButtonSet.OK_CANCEL
   );
   if (res.getSelectedButton() !== ui.Button.OK) return;
@@ -1456,6 +1456,9 @@ function handleCoach_(ss, body, props) {
     }
     if (status === 429) {
       return { ok: false, error: 'Dočasně vyčerpán limit Gemini API (HTTP 429). Zkus to za chvilku.' };
+    }
+    if (status === 404) {
+      return { ok: false, error: 'Model „' + model + '“ není dostupný (HTTP 404). V Google Tabulce zvol menu SpinLab → Vybrat model Gemini a zadej aktuální model (např. gemini-3.5-flash-lite).' + (apiErr ? ' Detail: ' + apiErr : '') };
     }
     return { ok: false, error: 'Chyba Gemini API (HTTP ' + status + ')' + (apiErr ? ': ' + apiErr : '.') };
   }

@@ -295,7 +295,7 @@ export async function startAudioRecorder({ maxSeconds = 60, onTick, onLevel, onA
     });
   } catch (err) {
     if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
-      throw new Error('Přístup k mikrofonu je zablokovaný. Povol mikrofon u ikony zámku/mikrofonu v adresním řádku prohlížeče.');
+      throw new Error('Přístup k mikrofonu je zablokovaný. Povol mikrofon v prohlížeči na bhulka.github.io/spinlab (ikona vlevo od adresy → Oprávnění → Mikrofon, u nainstalované aplikace na PC přes ⋮ → Informace o aplikaci → Nastavení webu).');
     }
     if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
       throw new Error('V zařízení nebyl nalezen žádný připojený mikrofon.');
