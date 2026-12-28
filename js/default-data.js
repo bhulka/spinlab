@@ -154,7 +154,7 @@ export const PILOT_DATASET = {
       minutes: 10,
       topicCode: 'FH3',
       problemId: 'PR0002',
-      sparringHint: '5 min spodní rotace do FH v cyklu bez zásobníku (čop → aktivní zatlačení trávou → kontrolovaný drajv/topspin → blok/zkrácení trávou → znovu čop), pak 5 min prázdný míč do FH.',
+      sparringHint: 'Začni do FH spodním míčem. Po mém zatlačení trávou volná dohra. Další pokus začíná novou výměnou. Po pěti minutách začínej prázdným míčem.',
       source: 'Gemini',
       trainingId: '',
       updatedAt: '2026-12-28 19:30',

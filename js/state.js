@@ -41,9 +41,11 @@ export function createEmptyState(withPilot = false) {
       revision: 0,
       sheetName: '',
       sheetId: '',
+      sheetHash: '',
       lastSyncAt: '',
       dirty: false,
       localCleared: false,
+      pilotLocalOnly: false,
       volnaId: null,
       baseSnapshot: null,
       lastUndoSnapshot: null,
@@ -187,25 +189,41 @@ export function migrateLegacyState(old) {
 }
 
 export function restoreBackupState(parsed, currentSync = {}) {
-  if (!parsed || (parsed.version !== 1 && parsed.version !== 2)) {
+  if (!parsed || typeof parsed !== 'object' || (parsed.version !== 1 && parsed.version !== 2)) {
     throw new Error('Neplatná verze zálohy SpinLab.');
   }
+  // Strict structural check BEFORE filling defaults so corrupted backups never wipe local state!
+  if (parsed.version === 2) {
+    if (!Array.isArray(parsed.trainings) || !Array.isArray(parsed.ratings)) {
+      throw new Error('Poškozená záloha: chybí platné pole tréninků nebo hodnocení.');
+    }
+    if (parsed.problems !== undefined && !Array.isArray(parsed.problems)) {
+      throw new Error('Poškozená záloha: neplatné pole problémů.');
+    }
+    if (parsed.prepared !== undefined && !Array.isArray(parsed.prepared)) {
+      throw new Error('Poškozená záloha: neplatné pole příprav.');
+    }
+    if (parsed.customPlans !== undefined && !Array.isArray(parsed.customPlans)) {
+      throw new Error('Poškozená záloha: neplatné pole vlastních sestav.');
+    }
+  } else if (parsed.version === 1 && !Array.isArray(parsed.logs)) {
+    throw new Error('Poškozená záloha v1: chybí pole záznamů.');
+  }
+
   const restored = parsed.version === 1 ? migrateLegacyState(parsed) : normalizeState(parsed);
   if (!restored) throw new Error('Zálohu se nepodařilo převést.');
-  // Basic integrity cleanup: drop ratings referencing unknown training IDs? Keep them or ensure valid shape
-  if (!Array.isArray(restored.trainings) || !Array.isArray(restored.ratings)) {
-    throw new Error('Poškozená struktura zálohy.');
-  }
-  // Keep current live sync connection details intact and mark dirty for safe merge
+  // Keep current live sync connection details intact and mark localCleared=true so older backup NEVER deletes newer remote rows!
   restored.sync = {
     ...restored.sync,
     url: currentSync.url || restored.sync.url || '',
     token: currentSync.token || restored.sync.token || '',
     sheetName: currentSync.sheetName || restored.sync.sheetName || '',
     sheetId: currentSync.sheetId || restored.sync.sheetId || '',
+    sheetHash: currentSync.sheetHash || '',
     revision: currentSync.revision || 0,
     baseSnapshot: null,
-    localCleared: false,
+    localCleared: true,
+    pilotLocalOnly: false,
     dirty: true,
   };
   sortStateCollections(restored);
@@ -582,6 +600,37 @@ export function validateCanonicalPayload(payload) {
           message: `Příprava ${r.ID || '?'} má neplatný stav „${r.Stav}“.`,
         });
         r.Stav = 'Naplánovaný';
+      }
+    }
+  }
+
+  // Cross-sheet referential integrity check (catches orphaned ratings/problems/preparations after manual row deletes in Sheets)
+  const validTrIds = new Set((d.treninky || []).map(t => String(t.ID || '').trim()).filter(Boolean));
+  if (Array.isArray(d.hodnoceni)) {
+    for (const r of d.hodnoceni) {
+      const trRef = String(r.ID_tréninku || '').trim();
+      if (trRef && !validTrIds.has(trRef)) {
+        issues.push({
+          sheet: 'Hodnocení',
+          id: r.ID || '?',
+          field: 'ID_tréninku',
+          rawValue: trRef,
+          message: `Hodnocení ${r.ID || '?'} odkazuje na neexistující trénink ${trRef} (pravděpodobně smazaný v Tabulce).`,
+        });
+      }
+    }
+  }
+  if (Array.isArray(d.problemy)) {
+    for (const r of d.problemy) {
+      const trRef = String(r.První_trénink || '').trim();
+      if (trRef && !validTrIds.has(trRef)) {
+        issues.push({
+          sheet: 'Problémy',
+          id: r.ID || '?',
+          field: 'První_trénink',
+          rawValue: trRef,
+          message: `Problém ${r.ID || '?'} odkazuje na neexistující trénink ${trRef}.`,
+        });
       }
     }
   }

@@ -197,7 +197,7 @@ function startSession(planObj, prepId = '') {
 }
 
 // ---------- Sync ----------
-async function runSync(forcePush = false) {
+async function runSync(forcePush = false, allowRevisionMerge = false) {
   if (!isSyncConfigured(S)) {
     openDialog(renderSettingsModal(S));
     return;
@@ -208,7 +208,7 @@ async function runSync(forcePush = false) {
   const startSeq = localMutationSeq;
   const preSyncLocal = structuredClone(S);
   try {
-    const res = await syncWithSheet(S, { forcePush });
+    const res = await syncWithSheet(S, { forcePush, allowRevisionMerge });
     if (res.conflict) {
       if (Array.isArray(res.fieldConflicts) && res.fieldConflicts.length && res.remoteState) {
         pendingFieldConflict = {
@@ -218,6 +218,12 @@ async function runSync(forcePush = false) {
           choices: res.fieldConflicts.map(() => 'remote'),
         };
         openFieldConflictDialog();
+      } else if (res.pilotIsolated) {
+        openDialog({
+          title: 'Pilotní data jsou jen lokálně',
+          body: `<p>${esc(res.message)}</p>`,
+          foot: btn('clearhistory', 'Vyčistit lokální kopii') + btn('close', 'Zavřít', 'btn primary'),
+        });
       } else {
         openDialog({
           title: 'Konflikt synchronizace',
@@ -292,22 +298,27 @@ async function resolveReview(index, decision) {
   }
   const { nextState, archiveEntry } = applyReviewDecision(S, rev, decision);
   nextState.sync.pendingReviews = (nextState.sync.pendingReviews || []).filter((_, i) => i !== index);
-  S = nextState;
-  persist(decision === 'approve');
 
-  // If connected to Google Sheets and row came from live sheet, archive immediately
+  // If connected to Google Sheets and row came from live sheet, commit atomically BEFORE mutating local S
+  // so a conflicted/rejected review can NEVER leak into a later Sync push!
   if (!rev.fromTsv && isSyncConfigured(S)) {
     try {
-      const res = await commitReviewToSheet(S, archiveEntry);
-      if (res.conflict) {
+      const res = await commitReviewToSheet(nextState, archiveEntry);
+      if (res.conflict || !res.synced) {
         toast(res.message || 'Tabulka se mezitím změnila — spusť synchronizaci znovu.');
-      } else if (res.synced) {
-        S = res.state;
-        persist(false);
+        render();
+        return;
       }
+      S = res.state;
+      persist(false);
     } catch {
-      toast('Rozhodnutí uloženo lokálně, odešle se při příští synchronizaci.');
+      toast('Spojení selhalo — zkus rozhodnutí potvrdit po obnovení připojení.');
+      render();
+      return;
     }
+  } else {
+    S = nextState;
+    persist(decision === 'approve');
   }
 
   render();
@@ -468,9 +479,8 @@ function handleAction(cmd) {
       runSync(false);
       break;
     case 'safemerge':
-      S.sync.revision = 0;
       closeModal();
-      runSync(false);
+      runSync(false, true);
       break;
     case 'fc': {
       const [idxStr, side] = v.split(':');
@@ -483,29 +493,77 @@ function handleAction(cmd) {
     case 'applyfc': {
       if (!pendingFieldConflict) break;
       const { conflicts, remoteState, choices, revision } = pendingFieldConflict;
-      const merged = mergeStatesThreeWay(S, remoteState, { baseSnapshot: S.sync.baseSnapshot, unionOnly: false }).mergedState;
       const idKeyOf = col => (col === 'profile' ? 'key' : col === 'topics' ? 'code' : 'id');
+      if (!S.sync.baseSnapshot) S.sync.baseSnapshot = {};
       conflicts.forEach((c, i) => {
-        const chosen = choices[i] === 'local' ? c.local : c.remote;
-        if (c.field === '_deleted') return;
-        const arr = merged[c.collection];
-        const rec = Array.isArray(arr) ? arr.find(x => x[idKeyOf(c.collection)] === c.id) : null;
-        if (rec) rec[c.field] = chosen;
+        const idKey = idKeyOf(c.collection);
+        const side = choices[i];
+        const remoteArr = Array.isArray(remoteState[c.collection]) ? remoteState[c.collection] : [];
+        const rOrig = remoteArr.find(x => x[idKey] === c.id);
+        if (!Array.isArray(S.sync.baseSnapshot[c.collection])) {
+          S.sync.baseSnapshot[c.collection] = [];
+        }
+        const baseArr = S.sync.baseSnapshot[c.collection];
+        const setBaseRec = recObj => {
+          const idx = baseArr.findIndex(x => x[idKey] === c.id);
+          if (recObj) {
+            if (idx >= 0) baseArr[idx] = structuredClone(recObj);
+            else baseArr.push(structuredClone(recObj));
+          } else if (idx >= 0) {
+            baseArr.splice(idx, 1);
+          }
+        };
+
+        if (c.field === '_deleted') {
+          const deleteChosen =
+            (side === 'local' && c.local === '(smazáno)') ||
+            (side === 'remote' && c.remote === '(smazáno)');
+          if (deleteChosen) {
+            S[c.collection] = (S[c.collection] || []).filter(x => x[idKey] !== c.id);
+            setBaseRec(rOrig || null);
+          } else if (side === 'remote' && rOrig) {
+            S[c.collection] = (S[c.collection] || []).filter(x => x[idKey] !== c.id);
+            S[c.collection].push(structuredClone(rOrig));
+            setBaseRec(rOrig);
+          } else {
+            setBaseRec(null);
+          }
+          return;
+        }
+
+        const chosen = side === 'local' ? c.local : c.remote;
+        const localArr = S[c.collection] || [];
+        let lRec = localArr.find(x => x[idKey] === c.id);
+        if (!lRec && rOrig) {
+          lRec = structuredClone(rOrig);
+          localArr.push(lRec);
+        }
+        if (lRec) lRec[c.field] = chosen;
+
+        if (rOrig) {
+          let bRec = baseArr.find(x => x[idKey] === c.id);
+          if (!bRec) {
+            bRec = structuredClone(rOrig);
+            baseArr.push(bRec);
+          } else {
+            bRec[c.field] = structuredClone(rOrig[c.field]);
+          }
+        }
       });
-      S = merged;
+      sortStateCollections(S);
       S.sync.revision = revision || S.sync.revision;
       S.sync.dirty = true;
       pendingFieldConflict = null;
       persist(true);
       closeModal();
-      runSync(true);
+      runSync(false, true);
       break;
     }
     case 'undosync': {
       const reverted = undoLastSync(S);
       if (!reverted) return toast('Žádný krok synchronizace k vrácení.');
       S = reverted;
-      persist(true);
+      persist(false);
       closeModal();
       render();
       toast('Poslední synchronizace vrácena u nezměněných polí.');
@@ -1307,7 +1365,9 @@ function handleAction(cmd) {
       S.sync.pendingReviews = [];
       S.sync.lastAutoSummary = [];
       S.sync.baseSnapshot = null;
-      S.sync.localCleared = true;
+      S.sync.localCleared = false;
+      S.sync.pilotLocalOnly = true;
+      S.sync.dirty = false;
       sortStateCollections(S);
       persist(false);
       goPage(0);
@@ -1325,6 +1385,7 @@ function handleAction(cmd) {
       S.sync.lastAutoSummary = [];
       S.sync.baseSnapshot = null;
       S.sync.localCleared = true;
+      S.sync.pilotLocalOnly = false;
       S.sync.dirty = false;
       persist(false);
       goPage(0);
@@ -1430,14 +1491,15 @@ document.addEventListener('change', async e => {
   if (t.id === 'restore' && t.files?.length) {
     try {
       const parsed = JSON.parse(await t.files[0].text());
-      if (!parsed || (parsed.version !== 2 && parsed.version !== 1)) throw new Error();
+      restoreBackupState(parsed, S.sync);
       pendingBackup = parsed;
       confirmAsk(
         `Záloha obsahuje ${(parsed.trainings || parsed.logs || []).length} tréninků. Nahradit lokální data?`,
         'yesrestore'
       );
-    } catch {
-      toast('Tento soubor není platná záloha SpinLab.');
+    } catch (err) {
+      pendingBackup = null;
+      toast(err?.message || 'Tento soubor není platná záloha SpinLab.');
       t.value = '';
     }
   }

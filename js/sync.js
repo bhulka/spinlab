@@ -116,7 +116,11 @@ function mergeTwoObjectsThreeWay(baseObj, localObj, remoteObj, ignoreFields, met
  * Safely merges `localState` and `remoteState` using:
  * 1) `baseSnapshot` (exact last mutually-confirmed snapshot) when available,
  * 2) server `lastWrittenHashes` vs `currentHashes` vs `localHashes` (detects manual edits in Sheets!),
- * 3) non-destructive union with ID reallocation on first connection (`revision === 0`) or after `localCleared`.
+ * 3) two-pass non-destructive union with collision-free ID reallocation & full cross-reference remapping.
+ *
+ * CRITICAL SAFETY INVARIANT:
+ * Without a shared `baseSnapshot` (first connection, restore, undo, localCleared),
+ * absence of a record in `local` NEVER triggers deleting that record from `remote`.
  */
 export function mergeStatesThreeWay(localState, remoteState, {
   baseSnapshot = null,
@@ -131,9 +135,19 @@ export function mergeStatesThreeWay(localState, remoteState, {
   const localHashes = computePayloadHashes(stateToSheetPayload(localState));
   const remoteHashes = currentHashes || computePayloadHashes(stateToSheetPayload(remoteState));
 
-  // Track ID remappings if unionOnly reallocates colliding local IDs (e.g. local TR0001 -> TR0009)
-  const trIdRemap = new Map();
-  const prepIdRemap = new Map();
+  // Track ID remappings across ALL prefixed collections for two-pass cross-reference rewriting!
+  const remaps = {
+    prepared: new Map(),
+    trainings: new Map(),
+    ratings: new Map(),
+    problems: new Map(),
+  };
+  const addedLocalOriginals = {
+    prepared: [],
+    trainings: [],
+    ratings: [],
+    problems: [],
+  };
 
   for (const col of COLLECTIONS) {
     const { stateKey, sheetKey, idKey, prefix, ignore } = col;
@@ -147,7 +161,8 @@ export function mergeStatesThreeWay(localState, remoteState, {
 
     const resultList = [];
     const allIds = new Set([...remoteMap.keys(), ...localMap.keys()]);
-    const usedIds = new Set(remoteMap.keys());
+    // Pre-reserve ALL IDs from BOTH sides so reallocated IDs NEVER collide with another local record!
+    const usedIds = new Set([...remoteMap.keys(), ...localMap.keys()]);
 
     for (const id of allIds) {
       const lRec = localMap.get(id);
@@ -160,32 +175,18 @@ export function mergeStatesThreeWay(localState, remoteState, {
 
       // Record exists only on remote
       if (!lRec && rRec) {
-        if (unionOnly) {
+        if (unionOnly || !bRec) {
+          // Without a shared baseSnapshot containing this record, NEVER interpret absence as a delete!
           resultList.push(structuredClone(rRec));
           continue;
         }
-        if (bRec) {
-          // Local intentionally deleted it since baseSnapshot
-          if (recordsEqual(bRec, rRec, ignore)) {
-            needsPush = true; // honor local deletion
-          } else {
-            // Remote modified while local deleted -> keep remote and report conflict
-            resultList.push(structuredClone(rRec));
-            fieldConflicts.push({ collection: stateKey, id, field: '_deleted', local: '(smazáno)', remote: '(upraveno v Tabulce)' });
-          }
-        } else if (writtenHash) {
-          // Was previously written on server, not present on local
-          if (rHash === writtenHash) {
-            // Local deleted it while remote stayed untouched
-            needsPush = true;
-          } else {
-            // Remote was manually modified -> preserve remote & flag conflict
-            resultList.push(structuredClone(rRec));
-            fieldConflicts.push({ collection: stateKey, id, field: '_deleted', local: '(smazáno)', remote: '(upraveno v Tabulce)' });
-          }
+        // We HAVE baseSnapshot where this record existed -> local explicitly deleted it
+        if (recordsEqual(bRec, rRec, ignore)) {
+          needsPush = true; // honor local deletion
         } else {
-          // Brand new on remote -> take it
+          // Remote modified while local deleted -> keep remote and report conflict
           resultList.push(structuredClone(rRec));
+          fieldConflicts.push({ collection: stateKey, id, field: '_deleted', local: '(smazáno)', remote: '(upraveno v Tabulce)' });
         }
         continue;
       }
@@ -193,9 +194,9 @@ export function mergeStatesThreeWay(localState, remoteState, {
       // Record exists only on local
       if (lRec && !rRec) {
         if (unionOnly) {
-          const copy = remapChildRefs(stateKey, structuredClone(lRec), trIdRemap, prepIdRemap);
+          const copy = structuredClone(lRec);
           resultList.push(copy);
-          usedIds.add(copy[idKey]);
+          if (addedLocalOriginals[stateKey]) addedLocalOriginals[stateKey].push(copy);
           needsPush = true;
           continue;
         }
@@ -208,7 +209,6 @@ export function mergeStatesThreeWay(localState, remoteState, {
             fieldConflicts.push({ collection: stateKey, id, field: '_deleted', local: '(upraveno v mobilu)', remote: '(smazáno v Tabulce)' });
           }
         } else if (writtenHash) {
-          // Deleted manually on remote; if local modified it, flag conflict, otherwise honor remote delete
           if (lHash === writtenHash) {
             // Honor remote deletion
           } else {
@@ -217,7 +217,8 @@ export function mergeStatesThreeWay(localState, remoteState, {
           }
         } else {
           // Brand new on local -> include and push!
-          resultList.push(structuredClone(lRec));
+          const copy = structuredClone(lRec);
+          resultList.push(copy);
           needsPush = true;
         }
         continue;
@@ -234,11 +235,11 @@ export function mergeStatesThreeWay(localState, remoteState, {
         resultList.push(structuredClone(rRec));
         const newId = nextPrefixedId(prefix, [...usedIds]);
         usedIds.add(newId);
-        const copy = remapChildRefs(stateKey, structuredClone(lRec), trIdRemap, prepIdRemap);
-        if (stateKey === 'trainings') trIdRemap.set(id, newId);
-        if (stateKey === 'prepared') prepIdRemap.set(id, newId);
+        const copy = structuredClone(lRec);
+        if (remaps[stateKey]) remaps[stateKey].set(id, newId);
         copy[idKey] = newId;
         resultList.push(copy);
+        if (addedLocalOriginals[stateKey]) addedLocalOriginals[stateKey].push(copy);
         needsPush = true;
         continue;
       }
@@ -270,9 +271,8 @@ export function mergeStatesThreeWay(localState, remoteState, {
         continue;
       }
 
-      // Neither baseSnapshot nor writtenHash (e.g. unionOnly for profile/goals/blocks):
       if (unionOnly) {
-        // Keep remote canonical version on first union for reference tables unless local was customized
+        // Keep remote canonical version on first union for reference tables (profile/goals/blocks)
         resultList.push(structuredClone(rRec));
       } else {
         resultList.push(structuredClone(rRec));
@@ -284,46 +284,86 @@ export function mergeStatesThreeWay(localState, remoteState, {
     merged[stateKey] = resultList;
   }
 
+  // Pass 2: Remap ALL cross-references on newly added/reallocated local records (including P -> TR/PR!)
+  for (const p of addedLocalOriginals.prepared) {
+    if (p.trainingId && remaps.trainings.has(p.trainingId)) p.trainingId = remaps.trainings.get(p.trainingId);
+    if (p.problemId && remaps.problems.has(p.problemId)) p.problemId = remaps.problems.get(p.problemId);
+  }
+  for (const t of addedLocalOriginals.trainings) {
+    if (t.prepId && remaps.prepared.has(t.prepId)) t.prepId = remaps.prepared.get(t.prepId);
+  }
+  for (const h of addedLocalOriginals.ratings) {
+    if (h.trainingId && remaps.trainings.has(h.trainingId)) h.trainingId = remaps.trainings.get(h.trainingId);
+  }
+  for (const pr of addedLocalOriginals.problems) {
+    if (pr.firstTrainingId && remaps.trainings.has(pr.firstTrainingId)) {
+      pr.firstTrainingId = remaps.trainings.get(pr.firstTrainingId);
+    }
+  }
+
   sortStateCollections(merged);
   return { mergedState: merged, fieldConflicts, needsPush };
 }
 
-function remapChildRefs(stateKey, rec, trIdRemap, prepIdRemap) {
-  if (stateKey === 'trainings' && rec.prepId && prepIdRemap.has(rec.prepId)) {
-    rec.prepId = prepIdRemap.get(rec.prepId);
-  }
-  if (stateKey === 'ratings' && rec.trainingId && trIdRemap.has(rec.trainingId)) {
-    rec.trainingId = trIdRemap.get(rec.trainingId);
-  }
-  if (stateKey === 'problems' && rec.firstTrainingId && trIdRemap.has(rec.firstTrainingId)) {
-    rec.firstTrainingId = trIdRemap.get(rec.firstTrainingId);
-  }
-  return rec;
+function hasAnyUserRecords(s) {
+  return (
+    (s.trainings && s.trainings.length > 0) ||
+    (s.ratings && s.ratings.length > 0) ||
+    (s.problems && s.problems.length > 0) ||
+    (s.prepared && s.prepared.length > 0) ||
+    (s.customPlans && s.customPlans.length > 0) ||
+    (s.blocks && s.blocks.some(b => b.custom))
+  );
 }
 
 /**
  * Full safe bidirectional sync cycle:
- * 1. ALWAYS pulls canonical state, record hashes, and inbox FIRST.
- * 2. Detects revision conflicts (multi-device) and manual Google Sheet edits (via record hashes / baseSnapshot).
- * 3. Validates canonical Sheet rows (blocks invalid manual edits like grade=7 from entering local state).
- * 4. Merges safely (3-way field-level merge, or non-destructive union on first connection / localCleared).
- * 5. Pushes merged changes only when needed and conflict-free (with expectedSheetHash guard).
- * 6. Reconciles `Nové_záznamy` via "Opatrnější poloautomat" and atomically commits & archives.
+ * 1. Guards against accidentally pushing local-only pilot sandbox data into a connected sheet.
+ * 2. ALWAYS pulls canonical state, sheetId, record hashes, and inbox FIRST.
+ * 3. Guards against sheet identity swap (`sheetId` mismatch).
+ * 4. Validates canonical Sheet rows (blocks invalid cells & orphaned references; never pushes over unresolved invalid cells).
+ * 5. Merges safely (clean pull on untouched first connect; 3-way field-level merge; or two-pass non-destructive union).
+ * 6. Pushes merged changes with `expectedSheetHash` guard.
+ * 7. Reconciles `Nové_záznamy` and atomically commits with `expectedSheetHash` & `Archiv_zápisů` guards.
  */
-export async function syncWithSheet(state, { forcePush = false } = {}) {
+export async function syncWithSheet(state, { forcePush = false, allowRevisionMerge = false } = {}) {
   if (!isSyncConfigured(state)) {
     throw new Error('Nejdřív nastav URL a tajný klíč v Nastavení.');
   }
+  if (!forcePush && state.sync.pilotLocalOnly) {
+    return {
+      conflict: true,
+      pilotIsolated: true,
+      message: 'V aplikaci jsou načtená ukázková pilotní data jen lokálně. Do připojené tabulky se neodesílají — vyčisti lokální kopii nebo přepni na pilotní tabulku.',
+      autoAccepted: [],
+      pendingReviews: [],
+      state,
+    };
+  }
+
   const { url, token } = state.sync;
 
   // Step 1: ALWAYS pull first so we never blindly wipe remote data!
   const pullRes = await postApi(url, { token, action: 'pull' });
 
-  // Step 2: Multi-device non-zero revision check when local has unsynced edits
+  // Step 2: Sheet identity guard (never wipe local data if connected URL switched to a different spreadsheet!)
+  if (!forcePush && state.sync.sheetId && pullRes.sheetId && pullRes.sheetId !== state.sync.sheetId) {
+    return {
+      conflict: true,
+      sheetChanged: true,
+      currentRevision: pullRes.revision,
+      message: `Připojená tabulka změnila identitu („${pullRes.sheetId}“ místo „${state.sync.sheetId}“). Přenos byl zastaven, aby se nesmíchala ani nesmazala tvoje data.`,
+      autoAccepted: [],
+      pendingReviews: [],
+      state,
+    };
+  }
+
+  // Step 3: Multi-device non-zero revision check when local has unsynced edits
   const isFirstConnect = !state.sync.revision || state.sync.revision === 0;
   const isUnionConnect = isFirstConnect || Boolean(state.sync.localCleared);
 
-  if (!forcePush && state.sync.dirty && !isUnionConnect && pullRes.revision !== state.sync.revision) {
+  if (!forcePush && !allowRevisionMerge && state.sync.dirty && !isUnionConnect && pullRes.revision !== state.sync.revision) {
     return {
       conflict: true,
       currentRevision: pullRes.revision,
@@ -334,7 +374,7 @@ export async function syncWithSheet(state, { forcePush = false } = {}) {
     };
   }
 
-  // Step 3: Validate canonical Sheet rows pulled from Google Sheets (catches manual invalid cells like grade 7)
+  // Step 4: Validate canonical Sheet rows pulled from Google Sheets (invalid cells & dangling refs)
   const validation = validateCanonicalPayload(pullRes.data);
   const remoteState = sheetPayloadToState(validation.sanitizedPayload, state);
   const validationReviews = validation.issues.map((iss, idx) => ({
@@ -346,19 +386,24 @@ export async function syncWithSheet(state, { forcePush = false } = {}) {
     typ: iss.sheet,
     id: iss.id,
     kind: 'error',
-    title: `Neplatná hodnota v listu ${iss.sheet} (${iss.id})`,
+    title: `Neplatný údaj v listu ${iss.sheet} (${iss.id})`,
     reasons: [iss.message],
-    diffs: [{ label: iss.field, before: '(neplatné v Tabulce)', after: '', afterDisplay: iss.rawValue }],
+    diffs: [{ label: iss.field, before: '(chyba v Tabulce)', after: '', afterDisplay: iss.rawValue }],
   }));
 
-  // Step 4: Merge local and remote safely
+  // Step 5: Merge local and remote safely
   const undoSnapshot = extractCanonicalSnapshot(state);
   let working;
   let needsPush = false;
+  const isCleanInitialPull = isFirstConnect && !state.sync.dirty && !hasAnyUserRecords(state);
 
   if (forcePush) {
     working = structuredClone(state);
     needsPush = true;
+  } else if (isCleanInitialPull) {
+    // Untouched fresh install -> pure read-only pull (never alters template text in Sheet!)
+    working = remoteState;
+    needsPush = false;
   } else if (state.sync.dirty || isUnionConnect) {
     const merge = mergeStatesThreeWay(state, remoteState, {
       baseSnapshot: isUnionConnect ? null : state.sync.baseSnapshot,
@@ -373,6 +418,7 @@ export async function syncWithSheet(state, { forcePush = false } = {}) {
         currentRevision: pullRes.revision,
         fieldConflicts: merge.fieldConflicts,
         remoteState,
+        sheetHash: pullRes.sheetHash,
         message: 'Stejný údaj se změnil v telefonu i v Tabulce. Vyber, kterou hodnotu zachovat.',
         autoAccepted: [],
         pendingReviews: [],
@@ -386,23 +432,40 @@ export async function syncWithSheet(state, { forcePush = false } = {}) {
     working = remoteState;
   }
 
+  // Do NOT push back over Google Sheets if remote canonical cells currently have unresolved validation errors
+  // (preserves e.g. manually typed invalid grade "7" until user fixes it in Sheets!)
+  if (needsPush && validation.issues.length > 0 && !forcePush) {
+    return {
+      conflict: true,
+      currentRevision: pullRes.revision,
+      message: 'V Google Tabulce jsou neplatné hodnoty — oprav je před odesláním místních změn, aby se původní buňka nepřepsala.',
+      autoAccepted: [],
+      pendingReviews: validationReviews,
+      validationIssues: validation.issues,
+      state,
+    };
+  }
+
+  let currentSheetHash = pullRes.sheetHash || '';
   working.sync = {
     ...state.sync,
     revision: pullRes.revision,
     sheetName: pullRes.sheetName || state.sync.sheetName,
     sheetId: pullRes.sheetId || state.sync.sheetId || '',
+    sheetHash: currentSheetHash,
     volnaId: pullRes.volnaId || state.sync.volnaId,
     dirty: false,
     localCleared: false,
+    pilotLocalOnly: false,
   };
 
-  // Step 5: Push merged changes if needed
+  // Step 6: Push merged changes if needed
   if (needsPush) {
     const pushRes = await postApi(url, {
       token,
       action: 'push',
       baseRevision: pullRes.revision,
-      expectedSheetHash: forcePush ? undefined : pullRes.sheetHash,
+      expectedSheetHash: forcePush ? undefined : currentSheetHash,
       force: forcePush,
       data: stateToSheetPayload(working),
     });
@@ -418,10 +481,14 @@ export async function syncWithSheet(state, { forcePush = false } = {}) {
     }
     working.sync.revision = pushRes.revision;
     working.sync.volnaId = pushRes.volnaId || working.sync.volnaId;
+    if (pushRes.sheetHash) {
+      currentSheetHash = pushRes.sheetHash;
+      working.sync.sheetHash = currentSheetHash;
+    }
     working.sync.dirty = false;
   }
 
-  // Step 6: Reconcile `Nové_záznamy` via "Opatrnější poloautomat"
+  // Step 7: Reconcile `Nové_záznamy` via "Opatrnější poloautomat"
   const inbox = Array.isArray(pullRes.inbox) ? pullRes.inbox : [];
   let autoAccepted = [];
   let pendingReviews = [...validationReviews];
@@ -434,6 +501,7 @@ export async function syncWithSheet(state, { forcePush = false } = {}) {
         token,
         action: 'commit_inbox',
         baseRevision: working.sync.revision,
+        expectedSheetHash: rec.archiveRows.length ? currentSheetHash : undefined,
         data: rec.archiveRows.length ? stateToSheetPayload(rec.nextState) : null,
         archiveRows: rec.archiveRows,
         holdRows: rec.holdRows,
@@ -453,9 +521,12 @@ export async function syncWithSheet(state, { forcePush = false } = {}) {
       working = rec.nextState;
       working.sync.revision = commitRes.revision;
       working.sync.volnaId = commitRes.volnaId || working.sync.volnaId;
+      if (commitRes.sheetHash) {
+        currentSheetHash = commitRes.sheetHash;
+        working.sync.sheetHash = currentSheetHash;
+      }
       autoAccepted = rec.autoAccepted;
 
-      // Refresh rowNumbers for held reviews after auto-archived rows were deleted!
       const freshInbox = Array.isArray(commitRes.inbox) ? commitRes.inbox : [];
       const refreshedReviews = rec.needsReview.map(rev => {
         const match = freshInbox.find(r => r.fingerprint === rev.fingerprint);
@@ -470,7 +541,8 @@ export async function syncWithSheet(state, { forcePush = false } = {}) {
   working.sync.pendingReviews = pendingReviews;
   working.sync.lastAutoSummary = autoAccepted;
   working.sync.baseSnapshot = extractCanonicalSnapshot(working);
-  working.sync.lastUndoSnapshot = undoSnapshot;
+  // Do not store an empty pre-first-pull snapshot as an undo target that could wipe remote history!
+  working.sync.lastUndoSnapshot = isCleanInitialPull ? null : undoSnapshot;
   working.sync.lastSyncAt = nowStamp();
 
   return {
@@ -487,12 +559,15 @@ export async function commitReviewToSheet(state, archiveEntry) {
     return { state, synced: false };
   }
   const { url, token } = state.sync;
+  const isRejection = archiveEntry.result === 'Zamítnuto';
   const res = await postApi(url, {
     token,
     action: 'commit_inbox',
     baseRevision: state.sync.revision || 0,
+    expectedSheetHash: isRejection ? undefined : (state.sync.sheetHash || undefined),
     force: false,
-    data: stateToSheetPayload(state),
+    // On rejection, NEVER rewrite canonical sheets — only move the rejected inbox row to Archiv_zápisů!
+    data: isRejection ? null : stateToSheetPayload(state),
     archiveRows: [archiveEntry],
     holdRows: [],
   });
@@ -501,17 +576,17 @@ export async function commitReviewToSheet(state, archiveEntry) {
       conflict: true,
       synced: false,
       state,
-      message: res.error || 'Vstupní řádek se v tabulce mezitím přesunul nebo změnil. Synchronizuj znovu.',
+      message: res.error || 'Tabulka nebo vstupní řádek se mezitím změnily. Synchronizuj znovu.',
     };
   }
   const next = structuredClone(state);
   next.sync.revision = res.revision;
   next.sync.volnaId = res.volnaId || next.sync.volnaId;
+  if (res.sheetHash) next.sync.sheetHash = res.sheetHash;
   next.sync.dirty = false;
   next.sync.baseSnapshot = extractCanonicalSnapshot(next);
   next.sync.lastSyncAt = nowStamp();
 
-  // Refresh remaining pendingReviews' rowNumbers from server response
   if (Array.isArray(res.inbox) && Array.isArray(next.sync.pendingReviews)) {
     next.sync.pendingReviews = next.sync.pendingReviews.map(rev => {
       const match = res.inbox.find(r => r.fingerprint === rev.fingerprint);
@@ -522,7 +597,8 @@ export async function commitReviewToSheet(state, archiveEntry) {
 }
 
 /**
- * Reverts only fields from `lastUndoSnapshot` that have not been manually changed since last sync.
+ * Reverts only collections untouched since the last sync.
+ * Clears baseSnapshot + marks localCleared so reverting local view NEVER deletes records from Google Sheets!
  */
 export function undoLastSync(state) {
   const prev = state.sync?.lastUndoSnapshot;
@@ -531,13 +607,14 @@ export function undoLastSync(state) {
   const restored = structuredClone(state);
   for (const col of COLLECTIONS) {
     const k = col.stateKey;
-    // Revert only collections that weren't modified locally since the sync
     if (JSON.stringify(state[k]) === JSON.stringify(base[k])) {
       restored[k] = structuredClone(prev[k]);
     }
   }
   restored.sync.lastUndoSnapshot = null;
-  restored.sync.dirty = true;
+  restored.sync.baseSnapshot = null;
+  restored.sync.localCleared = true;
+  restored.sync.dirty = false;
   sortStateCollections(restored);
   return restored;
 }

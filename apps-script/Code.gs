@@ -617,6 +617,31 @@ function handleCommitInbox_(ss, body) {
   const archiveReq = Array.isArray(body.archiveRows) ? body.archiveRows : [];
   const holdReq = Array.isArray(body.holdRows) ? body.holdRows : [];
 
+  // 0. Guard against missing Archiv_zápisů before deleting any rows from Nové_záznamy
+  if (archiveReq.length && !wsArch) {
+    return {
+      ok: false,
+      conflict: true,
+      currentRevision: curRev,
+      inbox: liveInbox,
+      error: 'Chybí list Archiv_zápisů. Zápis byl zastaven, aby se neztratily původní záznamy v Nové_záznamy.',
+    };
+  }
+
+  // 0b. Guard against concurrent manual edits in canonical sheets before writing canonical data
+  if (!body.force && body.data && body.expectedSheetHash) {
+    const liveHash = fnvHash_(JSON.stringify(computeCanonicalHashes_(readAllCanonical_(ss))));
+    if (liveHash !== body.expectedSheetHash) {
+      return {
+        ok: false,
+        conflict: true,
+        currentRevision: curRev,
+        inbox: liveInbox,
+        error: 'Hlavní listy Tabulky byly mezitím ručně upraveny. Načti data znovu před potvrzením dávky.',
+      };
+    }
+  }
+
   // 1. Verify ALL archive targets BEFORE mutating any canonical table or sheet!
   const archResolved = resolveInboxTargets_(liveInbox, archiveReq);
   if (archResolved.missing.length) {
@@ -733,32 +758,47 @@ function writeTable_(ss, sheetName, headers, records, opts) {
     return found >= 0 ? found : idx;
   });
 
-  // Preserve any extra user-added columns beyond our managed headers
+  // Preserve any extra user-added columns beyond our managed headers — KEYED BY RECORD ID (col 0)
+  const idHeader = headers[0];
+  const idColPos = colPositions[0];
+  const managedSet = {};
+  colPositions.forEach(p => { managedSet[p] = true; });
+  const hasExtraCols = lastCol > headers.length;
+  const extraById = {};
   const lastRow = ws.getLastRow();
+
   if (lastRow > 1) {
-    // Clear only our managed columns (never wipe extra user columns!)
-    const existing = ws.getRange(2, 1, lastRow - 1, lastCol).getValues();
-    const managedSet = {};
-    colPositions.forEach(p => { managedSet[p] = true; });
-    const hasExtraCols = lastCol > headers.length;
     if (!hasExtraCols) {
       ws.getRange(2, 1, lastRow - 1, headers.length).clearContent();
     } else {
-      const cleaned = existing.map(r => r.map((val, cIdx) => (managedSet[cIdx] ? '' : val)));
-      ws.getRange(2, 1, lastRow - 1, lastCol).setValues(cleaned);
+      const existing = ws.getRange(2, 1, lastRow - 1, lastCol).getValues();
+      const tz = ss.getSpreadsheetTimeZone();
+      existing.forEach(r => {
+        const recId = formatCell_(r[idColPos], tz);
+        if (!recId) return;
+        const extras = {};
+        for (let cIdx = 0; cIdx < lastCol; cIdx++) {
+          if (!managedSet[cIdx] && r[cIdx] !== '' && r[cIdx] !== null && r[cIdx] !== undefined) {
+            extras[cIdx] = r[cIdx];
+          }
+        }
+        if (Object.keys(extras).length) extraById[recId] = extras;
+      });
+      // Clear all data rows cleanly; extra columns are re-attached by ID below
+      ws.getRange(2, 1, lastRow - 1, lastCol).clearContent();
     }
   }
   if (!records.length) return;
 
-  const existingRows = lastCol > headers.length && ws.getLastRow() > 1
-    ? ws.getRange(2, 1, Math.max(records.length, ws.getLastRow() - 1), lastCol).getValues()
-    : null;
-
   const matrix = records.map((rec, idx) => {
     const rowNum = idx + 2;
-    const outRow = existingRows && existingRows[idx]
-      ? existingRows[idx].slice(0, lastCol)
-      : Array.from({ length: lastCol }, () => '');
+    const outRow = Array.from({ length: lastCol }, () => '');
+    const recId = String(rec[idHeader] === null || rec[idHeader] === undefined ? '' : rec[idHeader]).trim();
+    if (hasExtraCols && recId && extraById[recId]) {
+      Object.keys(extraById[recId]).forEach(cIdx => {
+        outRow[Number(cIdx)] = extraById[recId][cIdx];
+      });
+    }
 
     headers.forEach((h, colIdx) => {
       const targetCol = colPositions[colIdx];

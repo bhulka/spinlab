@@ -25,6 +25,13 @@ const ID_PATTERNS = {
 
 const TYPE_ORDER = { Plán: 1, Trénink: 2, Hodnocení: 3, Problém: 4 };
 
+function batchSortRank(row) {
+  // Independent plans (no PRxxxx dependency) go first so trainings referencing Pxxxx work;
+  // Plans depending on a problem (ID_vazby = PRxxxx) go AFTER Problém so same-batch TR -> PR -> P succeeds!
+  if (row.Typ === 'Plán' && /^PR\d{4}$/i.test(row.ID_vazby || '')) return 5;
+  return TYPE_ORDER[row.Typ] || 9;
+}
+
 export function parseTsvInbox(raw) {
   const lines = String(raw || '')
     .replace(/\r/g, '')
@@ -131,11 +138,11 @@ export function reconcileInbox(currentState, rawRows) {
   const topicCodes = new Set(nextState.topics.map(t => t.code.toUpperCase()));
   const blockIds = new Set(nextState.blocks.map(b => b.id.toUpperCase()));
 
-  // Sort batch so Plán & Trénink are processed before Hodnocení & Problém, and Nový before Oprava
+  // Sort batch so independent Plán & Trénink run before Hodnocení & Problém, and problem-linked Plán runs after Problém
   const indexed = (rawRows || []).map((raw, idx) => ({ raw, idx, row: normalizeRow(raw) }));
   indexed.sort((a, b) =>
     (a.row.Akce === 'Oprava' ? 1 : 0) - (b.row.Akce === 'Oprava' ? 1 : 0) ||
-    (TYPE_ORDER[a.row.Typ] || 9) - (TYPE_ORDER[b.row.Typ] || 9) ||
+    batchSortRank(a.row) - batchSortRank(b.row) ||
     a.idx - b.idx
   );
 
