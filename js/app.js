@@ -83,11 +83,15 @@ const coach = {
   messages: [],
   draft: '',
   busy: false,
+  recStarting: false,
   recording: false,
   recSeconds: 0,
+  recLevel: 0,
+  heardVoice: false,
   dictating: false,
-  speakReplies: false,
+  speakReplies: true,
   missingKey: false,
+  lastError: '',
   pendingRows: [],
   recorderHandle: null,
   dictHandle: null,
@@ -102,8 +106,11 @@ function cleanupCoachMedia() {
     try { coach.dictHandle.stop(); } catch {}
     coach.dictHandle = null;
   }
+  coach.recStarting = false;
   coach.recording = false;
   coach.recSeconds = 0;
+  coach.recLevel = 0;
+  coach.heardVoice = false;
   coach.dictating = false;
   stopSpeaking();
 }
@@ -130,6 +137,7 @@ async function sendCoachMessage({ text = '', audio = null, audioLabel = '' } = {
   coach.draft = '';
   coach.busy = true;
   coach.missingKey = false;
+  coach.lastError = '';
   refreshCoachDialog();
 
   try {
@@ -160,9 +168,10 @@ async function sendCoachMessage({ text = '', audio = null, audioLabel = '' } = {
       S.sync.coachEnabled = false;
       persist(false);
     }
+    coach.lastError = err.message || 'Trenér neodpověděl (zkontroluj připojení).';
     coach.messages.pop();
     if (cleanText) coach.draft = cleanText;
-    toast(err.message || 'Trenér neodpověděl (zkontroluj připojení).');
+    toast(coach.lastError);
   } finally {
     coach.busy = false;
     if (coach.open) refreshCoachDialog();
@@ -607,49 +616,72 @@ function handleAction(cmd) {
       break;
     }
     case 'coachrec': {
+      if (coach.recStarting) break;
       if (coach.recording && coach.recorderHandle) {
         const handle = coach.recorderHandle;
         coach.recorderHandle = null;
         coach.recording = false;
+        coach.recLevel = 0;
         handle.stop().then(rec => {
           sendCoachMessage({
             text: (coach.draft || '').trim(),
             audio: { mimeType: rec.mimeType, data: rec.data },
-            audioLabel: `Hlasová poznámka (${rec.durationSec} s)`,
+            audioLabel: `Hlasová zpráva (${rec.durationSec} s)`,
           });
         }).catch(err => {
-          toast(err.message || 'Nahrávání se nezdařilo.');
+          coach.lastError = err.message || 'Nahrávání se nezdařilo.';
+          toast(coach.lastError);
           if (coach.open) refreshCoachDialog();
         });
       } else {
         cleanupCoachMedia();
-        coach.recording = true;
-        coach.recSeconds = 0;
+        coach.recStarting = true;
+        coach.lastError = '';
         refreshCoachDialog();
         startAudioRecorder({
           maxSeconds: 60,
           onTick(secs) {
             if (coach.recording && secs !== coach.recSeconds) {
               coach.recSeconds = secs;
-              const recBtn = modal.querySelector('button[data-a="coachrec"]');
-              if (recBtn) {
-                const label = `Odeslat hlas (${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')})`;
-                recBtn.lastChild.textContent = label;
+              const clk = byId('recClock');
+              if (clk) clk.textContent = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+              if (secs >= 3 && !coach.heardVoice) {
+                const h = byId('recHint');
+                if (h) h.textContent = 'Mikrofon zatím neslyší hlas — zkontroluj, zda není ztlumený nebo vybraný jiný vstup.';
               }
+            }
+          },
+          onLevel(pct) {
+            if (!coach.recording) return;
+            coach.recLevel = pct;
+            const bar = byId('recLevel');
+            if (bar) bar.style.width = `${Math.max(4, pct)}%`;
+            if (pct >= 10 && !coach.heardVoice) {
+              coach.heardVoice = true;
+              const h = byId('recHint');
+              if (h) h.textContent = 'Mikrofon tě slyší. Až domluvíš, klepni na „Domluvil jsem — odeslat“.';
             }
           },
           onAutoStop() {
             if (coach.recording) handleAction('coachrec');
           },
         }).then(handle => {
-          if (!coach.open || !coach.recording) {
+          coach.recStarting = false;
+          if (!coach.open) {
             handle.cancel();
             return;
           }
           coach.recorderHandle = handle;
+          coach.recording = true;
+          coach.recSeconds = 0;
+          coach.recLevel = 4;
+          coach.heardVoice = false;
+          refreshCoachDialog();
         }).catch(err => {
+          coach.recStarting = false;
           coach.recording = false;
-          toast(err.message || 'Přístup k mikrofonu byl zamítnut.');
+          coach.lastError = err.message || 'Přístup k mikrofonu byl zamítnut.';
+          toast(coach.lastError);
           if (coach.open) refreshCoachDialog();
         });
       }
@@ -712,6 +744,7 @@ function handleAction(cmd) {
       coach.messages = [];
       coach.pendingRows = [];
       coach.draft = '';
+      coach.lastError = '';
       refreshCoachDialog();
       break;
     case 'coachdiscard':

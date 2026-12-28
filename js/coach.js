@@ -215,7 +215,11 @@ export async function askCoach(state, { message = '', audio = null, history = []
     throw new Error('Server nevrátil platný JSON. Ověř, že jsi v Apps Scriptu nasadil novou verzi kódu.');
   }
   if (!json.ok) {
-    const err = new Error(json.error || 'Chyba při komunikaci s hlasovým trenérem.');
+    let msg = json.error || 'Chyba při komunikaci s hlasovým trenérem.';
+    if (/Neznámá akce:\s*coach/i.test(msg)) {
+      msg = 'Apps Script v Google Tabulce má ještě starší verzi bez hlasového trenéra. Vlož aktuální apps-script/Code.gs a dej Nasadit → Spravovat nasazení → tužka → Nová verze → Nasadit.';
+    }
+    const err = new Error(msg);
     if (json.coachMissingKey) err.coachMissingKey = true;
     throw err;
   }
@@ -280,11 +284,25 @@ function blobToBase64(blob) {
   });
 }
 
-export async function startAudioRecorder({ maxSeconds = 60, onTick, onAutoStop } = {}) {
+export async function startAudioRecorder({ maxSeconds = 60, onTick, onLevel, onAutoStop } = {}) {
   if (!isAudioRecordingSupported()) {
     throw new Error('Tento prohlížeč nepodporuje nahrávání zvuku z mikrofonu.');
   }
-  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch (err) {
+    if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+      throw new Error('Přístup k mikrofonu je zablokovaný. Povol mikrofon u ikony zámku/mikrofonu v adresním řádku prohlížeče.');
+    }
+    if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
+      throw new Error('V zařízení nebyl nalezen žádný připojený mikrofon.');
+    }
+    throw new Error(err?.message || 'Nepodařilo se otevřít mikrofon.');
+  }
+
   const preferredTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
   const chosenMime = preferredTypes.find(t => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(t)) || '';
   const recorder = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
@@ -292,12 +310,41 @@ export async function startAudioRecorder({ maxSeconds = 60, onTick, onAutoStop }
   const startedAt = Date.now();
   let stopped = false;
 
+  // Live microphone level meter so the user immediately sees the mic is picking up their voice!
+  let audioCtx = null;
+  let meterTimer = null;
+  if (onLevel && typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext)) {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new AC();
+      const source = audioCtx.createMediaStreamSource(stream);
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 256;
+      source.connect(analyser);
+      const dataArr = new Uint8Array(analyser.frequencyBinCount);
+      meterTimer = setInterval(() => {
+        if (stopped) return;
+        analyser.getByteTimeDomainData(dataArr);
+        let sumSq = 0;
+        for (let i = 0; i < dataArr.length; i++) {
+          const v = (dataArr[i] - 128) / 128;
+          sumSq += v * v;
+        }
+        const rms = Math.sqrt(sumSq / dataArr.length);
+        const pct = Math.min(100, Math.round(rms * 380));
+        onLevel(pct);
+      }, 90);
+    } catch {}
+  }
+
   recorder.ondataavailable = ev => {
     if (ev.data && ev.data.size > 0) chunks.push(ev.data);
   };
 
   const cleanup = () => {
     clearInterval(timer);
+    if (meterTimer) clearInterval(meterTimer);
+    if (audioCtx) { try { audioCtx.close(); } catch {} audioCtx = null; }
     stream.getTracks().forEach(t => { try { t.stop(); } catch {} });
   };
 
@@ -310,7 +357,7 @@ export async function startAudioRecorder({ maxSeconds = 60, onTick, onAutoStop }
     }
   }, 250);
 
-  recorder.start();
+  recorder.start(250);
 
   return {
     stop() {
@@ -326,6 +373,9 @@ export async function startAudioRecorder({ maxSeconds = 60, onTick, onAutoStop }
             const rawMime = recorder.mimeType || chosenMime || 'audio/webm';
             const cleanMime = rawMime.split(';')[0].trim() || 'audio/webm';
             const blob = new Blob(chunks, { type: cleanMime });
+            if (!blob.size) {
+              return reject(new Error('Nahrávka byla prázdná — mluv prosím o chvilku déle nebo zkontroluj mikrofon.'));
+            }
             const data = await blobToBase64(blob);
             const durationSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
             resolve({ mimeType: cleanMime, data, durationSec });

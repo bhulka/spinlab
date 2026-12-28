@@ -547,9 +547,19 @@ export function renderCoachModal(S, coach) {
         <div class="chips">${starters.map(([label, prompt]) => btn(`coachquick:${prompt}`, esc(label), 'chip')).join('')}</div>
       </div>`;
 
-  const recLabel = coach.recording
-    ? `Odeslat hlas (${Math.floor(coach.recSeconds / 60)}:${String(coach.recSeconds % 60).padStart(2, '0')})`
-    : 'Nahrát hlas';
+  const recClock = `${Math.floor(coach.recSeconds / 60)}:${String(coach.recSeconds % 60).padStart(2, '0')}`;
+  const recBannerHtml = coach.recording
+    ? `<div class="rec-banner">
+        <div class="between">
+          <strong class="rec-status"><span class="recdot"></span>Nahrávám hlas · <span id="recClock">${recClock}</span></strong>
+          <span class="meta">Tlačítko nedrž — jen mluv</span>
+        </div>
+        <div class="vumeter" aria-label="Hlasitost mikrofonu"><span id="recLevel" style="width:${coach.recLevel || 4}%"></span></div>
+        <div class="meta" id="recHint">${coach.heardVoice ? 'Mikrofon tě slyší. Až domluvíš, klepni na „Domluvil jsem — odeslat“.' : 'Mluv normálně nahlas — ukazatel výše se rozhýbe podle tvého hlasu.'}</div>
+      </div>`
+    : coach.recStarting
+      ? `<div class="note amber">Připojuji mikrofon… (pokud prohlížeč zobrazí dotaz, klikni na Povolit).</div>`
+      : '';
 
   return {
     title: 'Hlasový trenér',
@@ -560,19 +570,27 @@ export function renderCoachModal(S, coach) {
         ${S.sync.coachModel ? tag(S.sync.coachModel, 'muted') : ''}
       </div>
       ${!configured ? hint('<b>Připoj nejdřív Google Tabulku</b>Hlasový trenér volá Gemini bezpečně přes tvůj Apps Script v Tabulce. Otevři Nastavení a ulož URL a tajný klíč.', 'warn') + btn('settings', 'Otevřít Nastavení', 'btn primary', 'gear') : ''}
-      ${coach.missingKey ? hint('<b>Chybí Gemini API klíč v Tabulce</b>1) Vygeneruj si bezplatný klíč na <code>aistudio.google.com/apikey</code>.<br>2) Otevři svou Google Tabulku → menu <b>SpinLab → Nastavit Gemini API klíč</b> a klíč vlož.<br>3) Vrať se sem a zkus to znovu.', 'amber') : ''}
+      ${coach.missingKey ? hint('<b>Chybí Gemini API klíč v Tabulce</b>1) Vygeneruj si bezplatný klíč na <code>aistudio.google.com/apikey</code> (stačí prázdný projekt).<br>2) Otevři svou Google Tabulku → menu <b>SpinLab → Nastavit Gemini API klíč</b> a klíč vlož.<br>3) Vrať se sem a zkus to znovu.', 'amber') : ''}
+      ${coach.lastError && !coach.missingKey ? hint(`<b>Nepodařilo se spojit s trenérem</b>${esc(coach.lastError)}`, 'warn') : ''}
       ${threadHtml}
       ${proposalHtml}
       ${configured ? `<div class="stack smallspace split">
-        <textarea id="coach_input" rows="2" placeholder="${coach.dictating ? 'Poslouchám češtinu… mluv' : 'Napiš zprávu nebo použij mikrofon níže…'}" ${coach.busy ? 'disabled' : ''}>${esc(coach.draft || '')}</textarea>
+        ${recBannerHtml}
+        ${!coach.recording ? `<textarea id="coach_input" rows="2" placeholder="Nebo sem napiš zprávu klávesnicí…" ${coach.busy ? 'disabled' : ''}>${esc(coach.draft || '')}</textarea>` : ''}
         <div class="coach-bar">
-          ${canRec ? btn('coachrec', esc(recLabel), coach.recording ? 'btn rec-active' : 'btn', 'mic', coach.busy ? 'disabled' : '') : ''}
+          ${canRec ? btn(
+            'coachrec',
+            coach.recording ? 'Domluvil jsem — odeslat' : coach.recStarting ? 'Připojuji mikrofon…' : 'Začít mluvit (klepni)',
+            coach.recording ? 'btn rec-active' : 'btn primary',
+            coach.recording ? 'check' : 'mic',
+            (coach.busy || coach.recStarting) ? 'disabled' : ''
+          ) : ''}
           ${coach.recording ? btn('coachrecancel', 'Zrušit', 'btn danger', 'close') : ''}
-          ${canDict && !coach.recording ? btn('coachdict', coach.dictating ? 'Zastavit diktát' : 'Diktovat', coach.dictating ? 'btn rec-active' : 'btn', 'mic', coach.busy ? 'disabled' : '') : ''}
-          ${!coach.recording ? btn('coachsend', coach.busy ? 'Odesílám…' : 'Odeslat', 'btn primary', 'send', coach.busy ? 'disabled' : '') : ''}
+          ${!coach.recording && !coach.recStarting ? btn('coachsend', coach.busy ? 'Odesílám…' : 'Odeslat text', canRec ? 'btn' : 'btn primary', 'send', coach.busy ? 'disabled' : '') : ''}
         </div>
+        <div class="meta">Hlas se nikam neukládá — odešle se jen na přepis do Gemini a hned zahodí.</div>
       </div>` : ''}`,
-    foot: (canSpeak ? btn('coachvoice', coach.speakReplies ? 'Hlas: Zap' : 'Hlas: Vyp', 'btn', 'speaker') : '') +
+    foot: (canSpeak ? btn('coachvoice', coach.speakReplies ? 'Číst odpovědi: Zap' : 'Číst odpovědi: Vyp', 'btn', 'speaker') : '') +
       (coach.messages.length ? btn('coachclear', 'Nový rozhovor', 'btn', 'reload') : '') +
       btn('close', 'Zavřít'),
   };

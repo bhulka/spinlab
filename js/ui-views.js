@@ -256,11 +256,10 @@ export function renderHome(S, ui) {
         </div>` : ''}
         <div class="card pad stack sidebox">
           <div class="row"><span class="tile soft">${icon('mic')}</span><div><h2>Trenér a Google Disk</h2><span class="meta">${isSyncConfigured(S) ? (S.sync.lastSyncAt ? `Poslední sync: ${esc(S.sync.lastSyncAt)}` : 'Připraveno k synchronizaci') : 'Lokální režim (bez připojení)'}</span></div></div>
-          <p class="sm">${isSyncConfigured(S) ? 'Mluv přímo s trenérem nad svými reálnými daty, nebo synchronizuj Google Tabulku.' : 'Připoj Google Tabulku v Nastavení, nebo vlož řádky ručně / vyzkoušej test 20. 12.'}</p>
+          <p class="sm">${isSyncConfigured(S) ? 'Mluv přímo s trenérem nad svými reálnými daty, nebo synchronizuj Google Tabulku.' : 'Připoj Google Tabulku v Nastavení pro hlasového trenéra a synchronizaci.'}</p>
           <div class="stack smallspace">
             ${isSyncConfigured(S) ? btn('coach', 'Hlasový trenér (mikrofon)', 'btn primary full', 'mic') : ''}
             ${isSyncConfigured(S) ? btn('sync', ui.syncing ? 'Synchronizuji…' : 'Synchronizovat s Diskem', 'btn full', 'sync', ui.syncing ? 'disabled' : '') : btn('settings', 'Připojit Google Tabulku', 'btn primary full', 'cloud')}
-            ${btn('paste', 'Ruční vložení / Test 20. 12.', 'btn full', 'upload')}
           </div>
         </div>
         ${recent ? `<div class="card"><div class="pad"><h3>Poslední trénink</h3></div>${trainingRow(S, recent)}</div>` : ''}
