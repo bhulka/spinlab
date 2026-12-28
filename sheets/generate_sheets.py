@@ -226,10 +226,73 @@ def add_validation(ws, col_letter, formula_str, end_row=500):
     dv.add(f"{col_letter}2:{col_letter}{end_row}")
 
 
+INSTRUKCE_ROWS = [
+    ["1. ZLATÁ PRAVIDLA", "Pravidlo", "Detail", "Poznámka"],
+    ["Kam zapisovat", "Zapisuj VÝHRADNĚ do listu Nové_záznamy", "Vždy přidávej nové řádky až na konec za poslední neprázdný řádek.", "Ostatní listy jsou JEN KE ČTENÍ. List Archiv_zápisů ignoruj."],
+    ["Jednoznačná ID", "Nikdy ID nevymýšlej ani nepočítej z hlavy", "Pro každý Nový záznam vezmi první volné ID z listu Volná_ID (Pxxxx, TRxxxx, Hxxxx, PRxxxx).", "Při více záznamech téhož typu v jednom rozhovoru pokračuj Volné_ID_2, Volné_ID_3…"],
+    ["Více tréninků v jeden den", "Vždy vyplň Část_dne a přesné ID_vazby", "Každý trénink má vlastní řádek Trénink s Ráno / Dopoledne / Odpoledne / Večer.", "Každé Hodnocení i Problém propoj na přesné ID_vazby = TRxxxx."],
+    ["Dodatečné opravy", "Použij Akce = Oprava a původní ID", "Najdi existující ID v Tréninky / Hodnocení / Problémy a přidej řádek na konec Nové_záznamy.", "Vyplň jen měněná pole — prázdná pole nikdy nesmažou uložená data."],
+    ["Ověření po zápisu", "Zapsaný řádek vždy znovu přečti", "Potvrď hráči přesná zapsaná ID a rozlišuj „zapsáno ke zpracování v Nové_záznamy“ od „převzato do deníku“.", "Do historie se řádky převezmou po synchronizaci v aplikaci SpinLab."],
+    ["2. HRÁČ A PROBLÉMY", "Pravidlo", "Detail", "Poznámka"],
+    ["Profil a priority", "Vždy čti listy Profil a Cíle", "Hráč na vozíku (pravák), S&T Unicorn, FH dlouhé čopy Hellfire X OX, BH Tenergy 05 (1,7 mm).", "Před návrhem tréninku čti Cíle, Problémy, Statistiky, Tréninky, Plány a Katalog."],
+    ["Pravidlo pro trávu (FH)", "Po zatlačení trávou nevynucuj další rotaci", "Po aktivním zatlačení dlouhými čopy nelze předpokládat stejnou rotaci u dalšího míče.", "Návrh pro aktivní FH končí zatlačením trávou nebo volnou dohrou."],
+    ["Bezpečnost mimo stůl", "Zajištěný vozík a stabilní sed", "Při bolesti cvičení okamžitě přerušit; počty opakování i pauzy lze upravit.", "Platí pro sestavy A a B."],
+    ["Životní cyklus problému", "Nejdřív ověř existující PRxxxx", "Pokud stejný otevřený problém už existuje v listu Problémy, aktualizuj ho přes Akce = Oprava.", "Příčinu bez potvrzení hráče nehádej — zapiš „Zatím neznámá“."],
+    ["Uzavření problému", "Nikdy neuzavírej jen za známku ve cvičení", "Stav Vyřešený navrhni jen po výslovném potvrzení hráče, že se zlepšení ověřilo v zápase.", "Aplikace SpinLab si uzavření vždy nechá ručně potvrdit."],
+    ["Styl rozhovoru", "Max. 1 otázka najednou", "Mluv česky a stručně. Neznámé údaje nech prázdné, nikdy nehádej.", "Pokud v aktuálním rozhraní nelze zapsat, vypiš řádky A–S oddělené tabulátorem."],
+    ["3. SLOUPCE Nové_záznamy", "Název sloupce", "Pravidlo vyplnění", "Povolené hodnoty / příklad"],
+    ["A", "Akce", "Nový záznam nebo úprava existujícího", "Nový / Oprava"],
+    ["B", "Typ", "Druh záznamu", "Plán / Trénink / Hodnocení / Problém"],
+    ["C", "ID", "U Nový z Volná_ID; u Oprava původní existující ID", "P0001 / TR0007 / H0015 / PR0003"],
+    ["D", "ID_vazby", "Hodnocení a Problém → TRxxxx; Plán → volitelně PRxxxx; Trénink → volitelně Pxxxx", "TR0008"],
+    ["E", "Datum", "Datum tréninku nebo plánu", "YYYY-MM-DD (např. 2026-12-20)"],
+    ["F", "Část_dne", "Vyplňuj vždy u Trénink a Plán", "Ráno / Dopoledne / Odpoledne / Večer"],
+    ["G", "Minuty", "Celková délka v minutách (celé číslo; u tréninku jen na řádku Trénink)", "90 nebo 120"],
+    ["H", "Pro_sparinga", "Podíl času pro sparinga z celkové délky (volitelné)", "50%"],
+    ["I", "Zápasy", "Zda se hrálo na body (jen u Trénink)", "Ano / Ne"],
+    ["J", "Kód_tématu", "Kód z listu Katalog (pokud chybí, nech prázdné a slova dej do Poznámka)", "BH3, FH3, PR1, TA3…"],
+    ["K", "Situace", "Pro cvičení a zápas vždy piš samostatné řádky Hodnocení!", "Cvičení / Zápas"],
+    ["L", "Známka", "1 velmi slabé, 2 slabé, 3 průměrné, 4 dobré, 5 velmi dobré (volitelné)", "1 až 5"],
+    ["M", "ID_bloků", "U Plán ID bloků z Plány; u Problém doporučená cvičení", "T1-05 nebo T1-02, T3-02"],
+    ["N", "Poznámka", "Plán: zadání pro sparinga; Trénink: souhrn; Hodnocení: pozorování; Problém: Zjištění / Vývoj", "Krátký věcný text"],
+    ["O", "Upřesnění", "Jen pro Problém: co přesně víme", "K míči se dostávám včas"],
+    ["P", "Příčina", "Jen pro Problém: nehádat bez potvrzení hráče", "Zatím neznámá"],
+    ["Q", "Ověření", "Jen pro Problém: jak zlepšení ověříme v zápase", "Sledovat 2. BH v závěrečném setu"],
+    ["R", "Stav_problému", "Jen pro Problém", "Otevřený / Řeší se / Vyřešený"],
+    ["S", "Stav_zpracování", "VŽDY NECH PRÁZDNÉ (používá jen aplikace)", "(prázdné)"],
+    ["4. VZOROVÉ ŘÁDKY", "Typ operace", "Příklad hodnot (sloupce A → R)", "Kdy použít"],
+    ["Nový trénink", "Akce=Nový, Typ=Trénink", "Nový | Trénink | TR0008 | | 2026-12-20 | Odpoledne | 120 | 40% | Ano | | | | | Odpolední trénink se závěrečným setem", "Po odehraném tréninku"],
+    ["Nové hodnocení", "Akce=Nový, Typ=Hodnocení", "Nový | Hodnocení | H0015 | TR0008 | 2026-12-20 | | | | | BH3 | Zápas | 3 | | Druhý BH v zápase občas v síti", "Samostatně pro Cvičení i Zápas"],
+    ["Nový problém", "Akce=Nový, Typ=Problém", "Nový | Problém | PR0003 | TR0008 | 2026-12-20 | | | | | BH3 | Zápas | | T1-02, T3-02 | Druhý BH v zápase končí v síti | K míči se dostávám včas | Zatím neznámá | Sledovat v setu | Otevřený", "Dlouhodobý problém ze zápasu"],
+    ["Oprava známky", "Akce=Oprava, Typ=Hodnocení", "Oprava | Hodnocení | H0015 | TR0008 | 2026-12-20 | | | | | BH3 | Zápas | 2 | | Oprava po rozhovoru — příliš mnoho chyb do sítě", "Dodatečná úprava staršího záznamu"],
+    ["Návrh tréninku", "Akce=Nový, Typ=Plán", "Nový | Plán | P0002 | PR0003 | 2026-12-30 | Odpoledne | 15 | | | BH3 | | | T1-02 | Rychlý první a druhý BH po bloku se změnou směru", "Plán na příští trénink"],
+]
+
+
 def build_workbook(out_path: Path, include_pilot: bool):
     wb = Workbook()
     # Remove default sheet
     wb.remove(wb.active)
+
+    # 0. Instrukce_Gemini (FIRST sheet so Gemini Live reads all rules automatically!)
+    ws_inst = wb.create_sheet("Instrukce_Gemini")
+    style_table(
+        ws_inst,
+        [
+            "SpinLab v2 · Instrukce pro hlasového trenéra Gemini",
+            "Před každou akcí přečti tento list a list Volná_ID",
+            "Zapisuj pouze na konec listu Nové_záznamy (sloupce A–R)",
+            "Ostatní listy jsou pouze ke čtení",
+        ],
+        INSTRUKCE_ROWS,
+        [24, 34, 58, 44],
+        id_col=1,
+    )
+    for r_i, row in enumerate(INSTRUKCE_ROWS, start=2):
+        if str(row[0]).startswith(("1.", "2.", "3.", "4.")):
+            for c_i in range(1, 5):
+                ws_inst.cell(row=r_i, column=c_i).fill = SUB_FILL
+                ws_inst.cell(row=r_i, column=c_i).font = SUB_FONT
 
     # 1. Profil
     ws_prof = wb.create_sheet("Profil")

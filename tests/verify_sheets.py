@@ -5,7 +5,7 @@ from openpyxl import load_workbook
 
 ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_SHEETS = [
-    "Profil", "Cíle", "Katalog", "Plány", "Příprava",
+    "Instrukce_Gemini", "Profil", "Cíle", "Katalog", "Plány", "Příprava",
     "Tréninky", "Hodnocení", "Problémy", "Statistiky",
     "Volná_ID", "Nové_záznamy", "Archiv_zápisů", "_ID_Výpočet",
 ]
