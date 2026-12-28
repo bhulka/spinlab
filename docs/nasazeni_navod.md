@@ -44,8 +44,19 @@
 
 ---
 
-## Část D: Nastavení hlasového trenéra Gemini
+## Část D: Aktivace hlasového trenéra přímo ve SpinLabu (doporučeno)
 
-1. V Gemini otevři svého **Gema** pro stolní tenis (nebo vytvoř nový).
-2. Do pole **Instrukce** vlož text ze souboru `docs/instrukce_gemini_v2.md`.
-3. Připoj k němu svou Google Tabulku na Google Disku a projdi test v `docs/test_scenar_20_prosince.md`.
+Hlasový trenér přímo v aplikaci (tlačítko mikrofonu v horní liště) vždy dostává přesný profil, cíle, otevřené problémy, statistiky, katalog 41 cvičení i volná ID přímo ze SpinLabu — nevymýšlí si kódy ani historii.
+
+1. **Získej bezplatný Gemini API klíč:**
+   - Otevři [Google AI Studio (API keys)](https://aistudio.google.com/apikey), přihlas se svým Google účtem a klikni na **Create API key**.
+2. **Ulož klíč bezpečně do Google Tabulky:**
+   - V Google Tabulce aktualizuj `apps-script/Code.gs` a v Apps Script editoru publikuj novou verzi (**Nasadit → Spravovat nasazení → tužka → Nová verze → Nasadit**).
+   - Obnov stránku Google Tabulky, klikni na horní menu **SpinLab → Nastavit Gemini API klíč (hlasový trenér)** a vlož svůj klíč.
+   - Při prvním volání z aplikace tě Apps Script může požádat o potvrzení jednoho nového oprávnění (`Připojení k externí službě` pro `generativelanguage.googleapis.com`); přístup k Google Disku/Tabulkám zůstává nadále přísně omezen jen na tuto jednu tabulku (`@OnlyCurrentDoc`).
+3. **Používání v aplikaci:**
+   - Klikni na ikonu **mikrofonu** v horní liště (nebo na **Hlasový trenér** na stránce Dnes).
+   - Stiskni **Nahrát hlas** (po domluvení znovu klepni pro odeslání — Gemini rozumí mluvené češtině včetně stolnětenisových pojmů), nebo použij **Diktovat** / textové pole.
+   - Každý navržený zápis nejdříve vidíš v náhledu a po kliknutí na **Převzít do SpinLabu** projde opatrnějším poloautomatem.
+
+> *(Alternativa bez API klíče: v Google Tabulce zůstává jako první list `Instrukce_Gemini`, takže při otevření tabulky v aplikaci Gemini stále funguje i zápis do `Nové_záznamy` a ruční synchronizace.)*

@@ -1,7 +1,7 @@
 import { BASE_PLANS, SHORT_PLAN_NAMES } from './default-data.js';
 import { renderCourtSvg } from './diagrams.js';
 import { isSyncConfigured } from './sync.js';
-import { btn, chip, day, esc, fmt, heroArt, hint, ib, icon, normalize, options, pretty, tag } from './utils.js';
+import { btn, chip, day, displayId, esc, fmt, heroArt, hint, ib, icon, normalize, options, pretty, tag } from './utils.js';
 
 export const DRILL_ALIASES = {
   PR1: 'Z trávy na bekhend',
@@ -82,7 +82,7 @@ export function trainingRow(S, tr) {
   const trRatings = S.ratings.filter(r => r.trainingId === tr.id);
   const topics = [...new Set(trRatings.map(r => getTopicName(S, r.topicCode)))];
   const sub = [
-    tr.id,
+    displayId(tr.id),
     tr.partOfDay,
     topics.join(' · ') || tr.partner || '',
   ].filter(Boolean).join(' · ');
@@ -117,7 +117,7 @@ export function problemCard(S, pr) {
   return `<article class="card pad stack">
     <div class="between wraprow">
       <div class="chips">
-        ${tag(pr.id, 'muted')}
+        ${tag(displayId(pr.id), 'muted')}
         ${pr.topicCode ? tag(`${pr.topicCode} · ${getTopicName(S, pr.topicCode)}`, 'lav') : ''}
         ${pr.context ? tag(pr.context, 'muted') : ''}
       </div>
@@ -255,10 +255,11 @@ export function renderHome(S, ui) {
           ${btn('issues', 'Otevřít životní cyklus problémů', 'link')}
         </div>` : ''}
         <div class="card pad stack sidebox">
-          <div class="row"><span class="tile soft">${icon('mic')}</span><div><h2>Gemini a Google Disk</h2><span class="meta">${isSyncConfigured(S) ? (S.sync.lastSyncAt ? `Poslední sync: ${esc(S.sync.lastSyncAt)}` : 'Připraveno k synchronizaci') : 'Lokální režim (bez připojení)'}</span></div></div>
-          <p class="sm">${isSyncConfigured(S) ? 'Stáhne nové zápisy z listu Nové_záznamy a odešle tvé změny.' : 'Připoj Google Tabulku v Nastavení, nebo vlož řádky ručně / vyzkoušej test 20. 12.'}</p>
+          <div class="row"><span class="tile soft">${icon('mic')}</span><div><h2>Trenér a Google Disk</h2><span class="meta">${isSyncConfigured(S) ? (S.sync.lastSyncAt ? `Poslední sync: ${esc(S.sync.lastSyncAt)}` : 'Připraveno k synchronizaci') : 'Lokální režim (bez připojení)'}</span></div></div>
+          <p class="sm">${isSyncConfigured(S) ? 'Mluv přímo s trenérem nad svými reálnými daty, nebo synchronizuj Google Tabulku.' : 'Připoj Google Tabulku v Nastavení, nebo vlož řádky ručně / vyzkoušej test 20. 12.'}</p>
           <div class="stack smallspace">
-            ${isSyncConfigured(S) ? btn('sync', ui.syncing ? 'Synchronizuji…' : 'Synchronizovat s Diskem', 'btn primary full', 'sync', ui.syncing ? 'disabled' : '') : btn('settings', 'Připojit Google Tabulku', 'btn primary full', 'cloud')}
+            ${isSyncConfigured(S) ? btn('coach', 'Hlasový trenér (mikrofon)', 'btn primary full', 'mic') : ''}
+            ${isSyncConfigured(S) ? btn('sync', ui.syncing ? 'Synchronizuji…' : 'Synchronizovat s Diskem', 'btn full', 'sync', ui.syncing ? 'disabled' : '') : btn('settings', 'Připojit Google Tabulku', 'btn primary full', 'cloud')}
             ${btn('paste', 'Ruční vložení / Test 20. 12.', 'btn full', 'upload')}
           </div>
         </div>

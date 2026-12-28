@@ -1,8 +1,15 @@
 import { BASE_PLANS } from './default-data.js';
+import {
+  computeMergedVolnaId,
+  isAudioRecordingSupported,
+  isSpeechRecognitionSupported,
+  isSpeechSynthesisSupported,
+  previewCoachProposal,
+} from './coach.js';
 import { getMoves, renderGraphic } from './diagrams.js';
 import { isSyncConfigured } from './sync.js';
 import { formatBlockTime, getBlockById, getPlanById, getTopicByCode, getTopicName, itemRow, planDuration } from './ui-views.js';
-import { GRADES, PARTS_OF_DAY, PROBLEM_STATUSES, btn, chip, esc, fmt, hint, ib, icon, options, pretty, tag } from './utils.js';
+import { GRADES, PARTS_OF_DAY, PROBLEM_STATUSES, btn, chip, displayId, esc, fmt, hint, ib, icon, options, pretty, tag } from './utils.js';
 
 export function renderPlanModal(S, id) {
   const p = getPlanById(S, id);
@@ -142,7 +149,7 @@ export function renderPrepEditorModal(S, prep, isNew) {
   const activeBlocks = S.blocks.filter(b => b.active !== false);
   const openProbs = S.problems.filter(p => p.status !== 'Vyřešený');
   return {
-    title: isNew ? `Naplánovat trénink (${prep.id})` : `Upravit přípravu ${prep.id}`,
+    title: isNew ? `Naplánovat trénink (${displayId(prep.id)})` : `Upravit přípravu ${displayId(prep.id)}`,
     body: `<div class="cols">
         <label>Datum<input type="date" id="pr_date" value="${esc(prep.date)}"></label>
         <label>Část dne<select id="pr_part">${options(['', ...PARTS_OF_DAY], prep.partOfDay, ['Neuvedeno', ...PARTS_OF_DAY])}</select></label>
@@ -234,7 +241,7 @@ export function renderTrainingEntryModal(S, draft, afterSession) {
     </div>`).join('');
 
   return {
-    title: existing ? `Upravit trénink ${draft.id}` : `Zapsat trénink ${draft.id}`,
+    title: existing ? `Upravit trénink ${displayId(draft.id)}` : `Zapsat trénink (${displayId(draft.id)})`,
     body: `<div class="cols3">
         <label>Datum<input type="date" id="ld" value="${esc(draft.date)}"></label>
         <label>Část dne<select id="lpart">${options(['', ...PARTS_OF_DAY], draft.partOfDay, ['Neuvedeno', ...PARTS_OF_DAY])}</select></label>
@@ -283,7 +290,7 @@ export function renderTrainingDetailModal(S, trId) {
   const linkedProblems = S.problems.filter(p => p.firstTrainingId === tr.id || (p.history || []).some(h => h.includes(tr.id)));
 
   return {
-    title: `${tr.id} · ${tr.name || 'Trénink'}`,
+    title: `${displayId(tr.id)} · ${tr.name || 'Trénink'}`,
     body: `<div class="chips">
         ${tag(fmt(tr.date))}
         ${tr.partOfDay ? tag(tr.partOfDay, 'muted') : ''}
@@ -315,7 +322,7 @@ export function renderProblemEditorModal(S, prob, isNew) {
   const activeBlocks = S.blocks.filter(b => b.active !== false);
 
   return {
-    title: isNew ? `Nový problém (${prob.id})` : `Problém ${prob.id}`,
+    title: isNew ? `Nový problém (${displayId(prob.id)})` : `Problém ${displayId(prob.id)}`,
     body: `<div class="cols3">
         <label>Kód tématu<select id="pb_topic">${options(topicCodes, prob.topicCode, topicLabels)}</select></label>
         <label>Situace<select id="pb_ctx">${options(['', 'Zápas', 'Cvičení'], prob.context, ['Neuvedeno', 'Zápas', 'Cvičení'])}</select></label>
@@ -458,6 +465,14 @@ export function renderSettingsModal(S) {
         </div>` : ''}
       </div>
       <div class="stack smallspace split">
+        <div class="between">
+          <h3>Hlasový trenér v aplikaci</h3>
+          ${S.sync.coachEnabled ? tag(S.sync.coachModel || 'Aktivní', '') : tag('Klíč v Tabulce', 'muted')}
+        </div>
+        <p class="sm">Hlasový trenér využívá tvůj osobní Gemini API klíč uložený bezpečně v Google Tabulce (<b>menu SpinLab → Nastavit Gemini API klíč</b>). Nikdy se neposílá na GitHub ani neukládá v prohlížeči.</p>
+        ${btn('coach', 'Otevřít hlasového trenéra', 'btn', 'mic')}
+      </div>
+      <div class="stack smallspace split">
         <div class="between"><h3>Herní profil</h3>${btn('editprofile', 'Upravit profil', 'mini', 'edit')}</div>
         <div class="sm">${S.profile.slice(0, 5).map(p => `<b>${esc(p.label)}:</b> ${esc(p.value)}`).join('<br>')}</div>
       </div>
@@ -473,7 +488,92 @@ export function renderSettingsModal(S) {
         </div>
         <p class="meta">Vyčištění lokální kopie nemaže historii v Google Tabulce (při další synchronizaci se sloučí bez ztráty dat).</p>
       </div>
-      <div class="meta">SpinLab PWA · verze 2.1 (3-cestné sloučení + opatrnější poloautomat)</div>`,
+      <div class="meta">SpinLab PWA · verze 2.2 (3-cestné sloučení + opatrnější poloautomat + hlasový trenér)</div>`,
     foot: btn('close', 'Zavřít'),
+  };
+}
+
+export function renderCoachModal(S, coach) {
+  const configured = isSyncConfigured(S);
+  const openProbs = S.problems.filter(p => p.status !== 'Vyřešený').length;
+  const activeBlocks = S.blocks.filter(b => b.active !== false).length;
+  const volna = computeMergedVolnaId(S);
+  const canRec = isAudioRecordingSupported();
+  const canDict = isSpeechRecognitionSupported();
+  const canSpeak = isSpeechSynthesisSupported();
+
+  let proposalHtml = '';
+  if (coach.pendingRows && coach.pendingRows.length) {
+    const preview = previewCoachProposal(S, coach.pendingRows);
+    proposalHtml = `<div class="card pad stack smallspace" style="border-color:var(--accent)">
+      <div class="between wraprow">
+        <strong>Navržený zápis od trenéra (${coach.pendingRows.length})</strong>
+        ${tag('Poloautomat', preview.needsReview.length ? 'amber' : '')}
+      </div>
+      ${preview.autoAccepted.length ? `<div class="stack tiny">
+        <div class="meta">Čisté záznamy k okamžitému převzetí (${preview.autoAccepted.length}):</div>
+        ${preview.autoAccepted.map(a => `<div class="note accent" style="padding:8px 11px;font-size:.88rem">${esc(a.summary)}</div>`).join('')}
+      </div>` : ''}
+      ${preview.needsReview.length ? `<div class="stack tiny">
+        <div class="meta">Zastaví se ke kontrole (${preview.needsReview.length}):</div>
+        ${preview.needsReview.map(r => `<div class="note warn" style="padding:8px 11px;font-size:.88rem"><b>${esc(r.title)}</b>${esc((r.reasons || []).join(' '))}</div>`).join('')}
+      </div>` : ''}
+      <div class="between wraprow">
+        ${btn('coachdiscard', 'Zahodit návrh', 'btn danger', 'close')}
+        ${btn('coachapply', 'Převzít do SpinLabu', 'btn primary', 'check')}
+      </div>
+    </div>`;
+  }
+
+  const starters = [
+    ['Navrhni příští trénink', 'Navrhni příští trénink podle mých cílů, statistik a otevřených problémů.'],
+    ['Zapiš dnešní trénink', 'Chci zapsat dnešní trénink.'],
+    ['Problémy a statistiky', 'Shrň moje otevřené problémy a nejslabší témata podle statistik.'],
+    ['Oprav hodnocení', 'Chci dodatečně upravit hodnocení z posledního tréninku.'],
+  ];
+
+  const threadHtml = coach.messages.length
+    ? `<div class="coach-thread" id="coachThread">${coach.messages.map((m, idx) => `
+        <div class="coach-msg ${m.role === 'user' ? 'user' : 'model'}">
+          ${m.audioLabel ? `<div class="meta" style="margin-bottom:3px">${icon('mic')} ${esc(m.audioLabel)}</div>` : ''}
+          <div class="break">${esc(m.text)}</div>
+          ${m.followUpQuestion ? `<div class="coach-q">${esc(m.followUpQuestion)}</div>` : ''}
+          ${m.role === 'model' && canSpeak ? `<div style="margin-top:6px">${btn(`coachspeak:${idx}`, 'Přečíst', 'link', 'speaker')}</div>` : ''}
+        </div>`).join('')}
+        ${coach.busy ? `<div class="coach-msg model"><span class="meta">Trenér pročítá tvůj profil, problémy a 41 cvičení…</span></div>` : ''}
+      </div>`
+    : `<div class="stack smallspace">
+        <p class="sm">Trenér vždy dostane tvůj přesný profil, otevřené problémy, statistiky i katalog cvičení přímo z aplikace — nevymýšlí si kódy ani historii. Zápisy vždy projdou opatrnějším poloautomatem.</p>
+        <div class="chips">${starters.map(([label, prompt]) => btn(`coachquick:${prompt}`, esc(label), 'chip')).join('')}</div>
+      </div>`;
+
+  const recLabel = coach.recording
+    ? `Odeslat hlas (${Math.floor(coach.recSeconds / 60)}:${String(coach.recSeconds % 60).padStart(2, '0')})`
+    : 'Nahrát hlas';
+
+  return {
+    title: 'Hlasový trenér',
+    body: `<div class="chips">
+        ${tag(`${activeBlocks} cvičení`, 'muted')}
+        ${tag(`${openProbs} aktivní problémy`, openProbs ? 'orange' : 'muted')}
+        ${tag(`Další ID: ${volna.TR}`, 'lav')}
+        ${S.sync.coachModel ? tag(S.sync.coachModel, 'muted') : ''}
+      </div>
+      ${!configured ? hint('<b>Připoj nejdřív Google Tabulku</b>Hlasový trenér volá Gemini bezpečně přes tvůj Apps Script v Tabulce. Otevři Nastavení a ulož URL a tajný klíč.', 'warn') + btn('settings', 'Otevřít Nastavení', 'btn primary', 'gear') : ''}
+      ${coach.missingKey ? hint('<b>Chybí Gemini API klíč v Tabulce</b>1) Vygeneruj si bezplatný klíč na <code>aistudio.google.com/apikey</code>.<br>2) Otevři svou Google Tabulku → menu <b>SpinLab → Nastavit Gemini API klíč</b> a klíč vlož.<br>3) Vrať se sem a zkus to znovu.', 'amber') : ''}
+      ${threadHtml}
+      ${proposalHtml}
+      ${configured ? `<div class="stack smallspace split">
+        <textarea id="coach_input" rows="2" placeholder="${coach.dictating ? 'Poslouchám češtinu… mluv' : 'Napiš zprávu nebo použij mikrofon níže…'}" ${coach.busy ? 'disabled' : ''}>${esc(coach.draft || '')}</textarea>
+        <div class="coach-bar">
+          ${canRec ? btn('coachrec', esc(recLabel), coach.recording ? 'btn rec-active' : 'btn', 'mic', coach.busy ? 'disabled' : '') : ''}
+          ${coach.recording ? btn('coachrecancel', 'Zrušit', 'btn danger', 'close') : ''}
+          ${canDict && !coach.recording ? btn('coachdict', coach.dictating ? 'Zastavit diktát' : 'Diktovat', coach.dictating ? 'btn rec-active' : 'btn', 'mic', coach.busy ? 'disabled' : '') : ''}
+          ${!coach.recording ? btn('coachsend', coach.busy ? 'Odesílám…' : 'Odeslat', 'btn primary', 'send', coach.busy ? 'disabled' : '') : ''}
+        </div>
+      </div>` : ''}`,
+    foot: (canSpeak ? btn('coachvoice', coach.speakReplies ? 'Hlas: Zap' : 'Hlas: Vyp', 'btn', 'speaker') : '') +
+      (coach.messages.length ? btn('coachclear', 'Nový rozhovor', 'btn', 'reload') : '') +
+      btn('close', 'Zavřít'),
   };
 }

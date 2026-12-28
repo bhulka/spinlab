@@ -1,3 +1,11 @@
+import {
+  askCoach,
+  coachRowsToInboxFormat,
+  speakCzech,
+  startAudioRecorder,
+  startCzechDictation,
+  stopSpeaking,
+} from './coach.js';
 import { BASE_PLANS, DEFAULT_BLOCKS, PILOT_DATASET, QUICK_SPARRING, SAMPLE_DEC20_STEP1_TSV, SAMPLE_DEC20_STEP2_FIX_TSV } from './default-data.js';
 import { getMoves, renderGraphic } from './diagrams.js';
 import { applyReviewDecision, parseTsvInbox, reconcileInbox } from './reconcile.js';
@@ -6,6 +14,7 @@ import { buildPairingUrl, commitReviewToSheet, consumePairingHash, isSyncConfigu
 import {
   renderBlockDetailModal,
   renderBlockEditorModal,
+  renderCoachModal,
   renderCustomPlanMakerModal,
   renderGoalEditorModal,
   renderPasteModal,
@@ -29,7 +38,7 @@ import {
   renderJournal,
   renderPlans,
 } from './ui-views.js';
-import { LOGO_SVG, btn, day, esc, ib, icon, nowStamp, uid } from './utils.js';
+import { LOGO_SVG, btn, day, displayId, esc, ib, icon, nowStamp, uid } from './utils.js';
 
 const byId = id => document.getElementById(id);
 const root = byId('root');
@@ -68,6 +77,98 @@ let pendingFieldConflict = null;
 let localMutationSeq = 0;
 let noticeTimer = null;
 
+// Ephemeral in-app voice coach state
+const coach = {
+  open: false,
+  messages: [],
+  draft: '',
+  busy: false,
+  recording: false,
+  recSeconds: 0,
+  dictating: false,
+  speakReplies: false,
+  missingKey: false,
+  pendingRows: [],
+  recorderHandle: null,
+  dictHandle: null,
+};
+
+function cleanupCoachMedia() {
+  if (coach.recorderHandle) {
+    try { coach.recorderHandle.cancel(); } catch {}
+    coach.recorderHandle = null;
+  }
+  if (coach.dictHandle) {
+    try { coach.dictHandle.stop(); } catch {}
+    coach.dictHandle = null;
+  }
+  coach.recording = false;
+  coach.recSeconds = 0;
+  coach.dictating = false;
+  stopSpeaking();
+}
+
+function refreshCoachDialog() {
+  coach.open = true;
+  openDialog(renderCoachModal(S, coach));
+  const thread = byId('coachThread');
+  if (thread) thread.scrollTop = thread.scrollHeight;
+}
+
+async function sendCoachMessage({ text = '', audio = null, audioLabel = '' } = {}) {
+  const cleanText = String(text || '').trim();
+  if (!cleanText && !audio) return toast('Napiš zprávu nebo nahraj hlas.');
+  if (coach.busy) return;
+
+  const history = coach.messages.map(m => ({ role: m.role, text: m.text }));
+  const userBubble = {
+    role: 'user',
+    text: cleanText || '(hlasová zpráva — přepisuji…)',
+    audioLabel: audioLabel || '',
+  };
+  coach.messages.push(userBubble);
+  coach.draft = '';
+  coach.busy = true;
+  coach.missingKey = false;
+  refreshCoachDialog();
+
+  try {
+    const res = await askCoach(S, { message: cleanText, audio, history });
+    if (res.transcript && !cleanText) {
+      userBubble.text = res.transcript;
+    }
+    if (res.model) S.sync.coachModel = res.model;
+    S.sync.coachEnabled = true;
+    if (res.volnaId) S.sync.volnaId = res.volnaId;
+    persist(false);
+
+    const modelText = res.reply || 'Hotovo.';
+    coach.messages.push({
+      role: 'model',
+      text: modelText,
+      followUpQuestion: res.followUpQuestion || '',
+    });
+    if (Array.isArray(res.rows) && res.rows.length) {
+      coach.pendingRows = res.rows;
+    }
+    if (coach.speakReplies) {
+      speakCzech([modelText, res.followUpQuestion].filter(Boolean).join(' '));
+    }
+  } catch (err) {
+    if (err.coachMissingKey) {
+      coach.missingKey = true;
+      S.sync.coachEnabled = false;
+      persist(false);
+    }
+    coach.messages.pop();
+    if (cleanText) coach.draft = cleanText;
+    toast(err.message || 'Trenér neodpověděl (zkontroluj připojení).');
+  } finally {
+    coach.busy = false;
+    if (coach.open) refreshCoachDialog();
+  }
+}
+
 function persist(markDirty = false) {
   if (markDirty) localMutationSeq++;
   ui.localOk = saveState(S, markDirty);
@@ -92,6 +193,10 @@ function openDialog({ title, body, foot = '' }) {
 }
 
 function closeModal() {
+  if (coach.open) {
+    coach.open = false;
+    cleanupCoachMedia();
+  }
   if (byId('toast')?.parentNode === modal) document.body.append(byId('toast'));
   if (modal.open) modal.close();
   modal.innerHTML = '';
@@ -127,6 +232,7 @@ function renderShell() {
       btn(`page:${i}`, n, `navbutton${ui.page === i ? ' active' : ''}`, ['home', 'calendar', 'grid', 'book'][i], ui.page === i ? 'aria-current="page"' : '')
     ).join('')}</nav>` +
     `<div class="tools">
+      ${ib('coach', 'mic', 'Hlasový trenér', 'round green')}
       ${syncBtn}
       ${ib('theme', S.theme === 'dark' ? 'sun' : 'moon', S.theme === 'dark' ? 'Světlý režim' : 'Tmavý režim')}
       ${ib('settings', 'gear', 'Nastavení')}
@@ -208,7 +314,7 @@ async function runSync(forcePush = false, allowRevisionMerge = false) {
   const startSeq = localMutationSeq;
   const preSyncLocal = structuredClone(S);
   try {
-    const res = await syncWithSheet(S, { forcePush, allowRevisionMerge });
+    const res = await syncWithSheet(preSyncLocal, { forcePush, allowRevisionMerge });
     if (res.conflict) {
       if (Array.isArray(res.fieldConflicts) && res.fieldConflicts.length && res.remoteState) {
         pendingFieldConflict = {
@@ -300,8 +406,10 @@ async function resolveReview(index, decision) {
   nextState.sync.pendingReviews = (nextState.sync.pendingReviews || []).filter((_, i) => i !== index);
 
   // If connected to Google Sheets and row came from live sheet, commit atomically BEFORE mutating local S
-  // so a conflicted/rejected review can NEVER leak into a later Sync push!
+  // and preserve any local edits created in-flight while the network request was waiting!
   if (!rev.fromTsv && isSyncConfigured(S)) {
+    const startSeq = localMutationSeq;
+    const preReviewLocal = structuredClone(S);
     try {
       const res = await commitReviewToSheet(nextState, archiveEntry);
       if (res.conflict || !res.synced) {
@@ -309,8 +417,20 @@ async function resolveReview(index, decision) {
         render();
         return;
       }
-      S = res.state;
-      persist(false);
+      if (localMutationSeq !== startSeq) {
+        const merged = mergeStatesThreeWay(S, res.state, { baseSnapshot: preReviewLocal, unionOnly: false });
+        const combined = merged.mergedState;
+        combined.sync = {
+          ...res.state.sync,
+          dirty: true,
+          pendingReviews: res.state.sync.pendingReviews,
+        };
+        S = combined;
+        saveState(S, false);
+      } else {
+        S = res.state;
+        persist(false);
+      }
     } catch {
       toast('Spojení selhalo — zkus rozhodnutí potvrdit po obnovení připojení.');
       render();
@@ -323,9 +443,9 @@ async function resolveReview(index, decision) {
 
   render();
   if (S.sync.pendingReviews.length) {
-    openDialog(renderReviewsModal(S));
+    if (modal.open) openDialog(renderReviewsModal(S));
   } else {
-    closeModal();
+    if (modal.open) closeModal();
     toast(decision === 'approve' ? 'Změna byla potvrzena a uložena.' : 'Návrh byl zamítnut.');
   }
 }
@@ -447,7 +567,7 @@ function saveTrainingDraft() {
   persist(true);
   ui.journalTab = 'Historie';
   goPage(3);
-  toast(`Trénink ${trRecord.id} uložen.`);
+  toast(`Trénink (${displayId(trRecord.id)}) uložen.`);
 }
 
 // ---------- Action Dispatch ----------
@@ -475,6 +595,154 @@ function handleAction(cmd) {
     case 'settings':
       openDialog(renderSettingsModal(S));
       break;
+    case 'coach':
+      refreshCoachDialog();
+      break;
+    case 'coachquick':
+      sendCoachMessage({ text: v });
+      break;
+    case 'coachsend': {
+      const txt = (byId('coach_input')?.value || coach.draft || '').trim();
+      sendCoachMessage({ text: txt });
+      break;
+    }
+    case 'coachrec': {
+      if (coach.recording && coach.recorderHandle) {
+        const handle = coach.recorderHandle;
+        coach.recorderHandle = null;
+        coach.recording = false;
+        handle.stop().then(rec => {
+          sendCoachMessage({
+            text: (coach.draft || '').trim(),
+            audio: { mimeType: rec.mimeType, data: rec.data },
+            audioLabel: `Hlasová poznámka (${rec.durationSec} s)`,
+          });
+        }).catch(err => {
+          toast(err.message || 'Nahrávání se nezdařilo.');
+          if (coach.open) refreshCoachDialog();
+        });
+      } else {
+        cleanupCoachMedia();
+        coach.recording = true;
+        coach.recSeconds = 0;
+        refreshCoachDialog();
+        startAudioRecorder({
+          maxSeconds: 60,
+          onTick(secs) {
+            if (coach.recording && secs !== coach.recSeconds) {
+              coach.recSeconds = secs;
+              const recBtn = modal.querySelector('button[data-a="coachrec"]');
+              if (recBtn) {
+                const label = `Odeslat hlas (${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')})`;
+                recBtn.lastChild.textContent = label;
+              }
+            }
+          },
+          onAutoStop() {
+            if (coach.recording) handleAction('coachrec');
+          },
+        }).then(handle => {
+          if (!coach.open || !coach.recording) {
+            handle.cancel();
+            return;
+          }
+          coach.recorderHandle = handle;
+        }).catch(err => {
+          coach.recording = false;
+          toast(err.message || 'Přístup k mikrofonu byl zamítnut.');
+          if (coach.open) refreshCoachDialog();
+        });
+      }
+      break;
+    }
+    case 'coachrecancel':
+      cleanupCoachMedia();
+      if (coach.open) refreshCoachDialog();
+      break;
+    case 'coachdict': {
+      if (coach.dictating && coach.dictHandle) {
+        coach.dictHandle.stop();
+        coach.dictHandle = null;
+        coach.dictating = false;
+        refreshCoachDialog();
+      } else {
+        cleanupCoachMedia();
+        try {
+          const baseDraft = (coach.draft || '').trim();
+          coach.dictating = true;
+          refreshCoachDialog();
+          coach.dictHandle = startCzechDictation({
+            onInterim(txt) {
+              coach.draft = [baseDraft, txt].filter(Boolean).join(' ');
+              const inp = byId('coach_input');
+              if (inp) inp.value = coach.draft;
+            },
+            onFinal(txt) {
+              coach.draft = [baseDraft, txt].filter(Boolean).join(' ');
+            },
+            onError() {
+              toast('Diktát se nepodařil — zkus tlačítko Nahrát hlas.');
+            },
+            onEnd() {
+              coach.dictating = false;
+              coach.dictHandle = null;
+              if (coach.open) refreshCoachDialog();
+            },
+          });
+        } catch (err) {
+          coach.dictating = false;
+          toast(err.message || 'Diktát není v tomto prohlížeči dostupný.');
+          refreshCoachDialog();
+        }
+      }
+      break;
+    }
+    case 'coachspeak': {
+      const m = coach.messages[k];
+      if (m) speakCzech([m.text, m.followUpQuestion].filter(Boolean).join(' '));
+      break;
+    }
+    case 'coachvoice':
+      coach.speakReplies = !coach.speakReplies;
+      if (!coach.speakReplies) stopSpeaking();
+      refreshCoachDialog();
+      break;
+    case 'coachclear':
+      cleanupCoachMedia();
+      coach.messages = [];
+      coach.pendingRows = [];
+      coach.draft = '';
+      refreshCoachDialog();
+      break;
+    case 'coachdiscard':
+      coach.pendingRows = [];
+      refreshCoachDialog();
+      toast('Navržený zápis od trenéra zahozen.');
+      break;
+    case 'coachapply': {
+      if (!coach.pendingRows.length) break;
+      const inboxRows = coachRowsToInboxFormat(coach.pendingRows);
+      const res = reconcileInbox(S, inboxRows);
+      S = res.nextState;
+      S.sync.pendingReviews = [...(S.sync.pendingReviews || []), ...res.needsReview];
+      S.sync.lastAutoSummary = res.autoAccepted;
+      coach.pendingRows = [];
+      persist(res.autoAccepted.length > 0);
+      render();
+      if (res.needsReview.length) {
+        coach.open = false;
+        cleanupCoachMedia();
+        toast(`Převzato ${res.autoAccepted.length} · ke kontrole čeká ${res.needsReview.length}.`);
+        openDialog(renderReviewsModal(S));
+      } else {
+        closeModal();
+        toast(`Převzato ${res.autoAccepted.length} záznamů od trenéra.`);
+        if (isSyncConfigured(S) && navigator.onLine && !S.sync.pilotLocalOnly) {
+          runSync(false);
+        }
+      }
+      break;
+    }
     case 'sync':
       runSync(false);
       break;
@@ -1311,6 +1579,8 @@ function handleAction(cmd) {
         S.sync.token = token;
         S.sync.sheetName = res.sheetName || '';
         S.sync.volnaId = res.volnaId || S.sync.volnaId;
+        S.sync.coachEnabled = Boolean(res.coachEnabled);
+        S.sync.coachModel = res.coachModel || '';
         persist(false);
         renderShell();
         openDialog(renderSettingsModal(S));
@@ -1346,7 +1616,7 @@ function handleAction(cmd) {
         try {
           S = restoreBackupState(pendingBackup, S.sync);
           pendingBackup = null;
-          persist(true);
+          persist(false);
           goPage(0);
           toast('Záloha byla obnovena.');
         } catch (err) {
@@ -1384,7 +1654,8 @@ function handleAction(cmd) {
       S.sync.pendingReviews = [];
       S.sync.lastAutoSummary = [];
       S.sync.baseSnapshot = null;
-      S.sync.localCleared = true;
+      S.sync.localCleared = false;
+      S.sync.restoreMode = 'same-sheet';
       S.sync.pilotLocalOnly = false;
       S.sync.dirty = false;
       persist(false);
@@ -1401,6 +1672,11 @@ modal.addEventListener('cancel', e => {
 });
 
 document.addEventListener('keydown', e => {
+  if (e.target?.id === 'coach_input' && e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    handleAction('coachsend');
+    return;
+  }
   if (!modal.open || !byId('viz') || !['ArrowRight', 'ArrowLeft'].includes(e.key) || e.ctrlKey || e.altKey || e.metaKey) return;
   const dir = e.key === 'ArrowRight' ? '1' : '-1';
   const target = byId('viz').querySelector(`[data-dir="${dir}"]`);
@@ -1425,6 +1701,10 @@ document.addEventListener('input', e => {
     ui.query = t.value;
     const res = byId('results');
     if (res) res.innerHTML = renderCatalogResultsHtml(S, ui);
+    return;
+  }
+  if (t.id === 'coach_input') {
+    coach.draft = t.value;
     return;
   }
   if (t.id === 'cName' && draftPlan) draftPlan.name = t.value;

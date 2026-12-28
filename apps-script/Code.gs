@@ -16,6 +16,10 @@ const PROP_TOKEN = 'SPINLAB_SECRET_TOKEN';
 const PROP_REV = 'SPINLAB_REVISION';
 const PROP_HASH_COUNT = 'SPINLAB_HASH_CHUNKS';
 const PROP_HASH_PREFIX = 'SPINLAB_HASH_';
+const PROP_OP_LOG = 'SPINLAB_OP_LOG';
+const PROP_GEMINI_KEY = 'SPINLAB_GEMINI_API_KEY';
+const PROP_GEMINI_MODEL = 'SPINLAB_GEMINI_MODEL';
+const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 const CALC_MAX_ROWS = 601;
 
 const SHEETS = {
@@ -83,6 +87,9 @@ function onOpen() {
     .addItem('Vygenerovat nový klíč', 'resetujTokenSpinLab')
     .addItem('Přepočítat statistiky', 'prepocitatStatistikyMenu')
     .addSeparator()
+    .addItem('Nastavit Gemini API klíč (hlasový trenér)', 'nastavitGeminiApiKlic')
+    .addItem('Vybrat model Gemini', 'nastavitGeminiModel')
+    .addSeparator()
     .addItem('Vytvořit / aktualizovat list Instrukce_Gemini', 'vytvoritInstrukceGemini')
     .addToUi();
 }
@@ -132,6 +139,40 @@ function resetujTokenSpinLab() {
 function prepocitatStatistikyMenu() {
   refreshStatistiky_(SpreadsheetApp.getActiveSpreadsheet());
   SpreadsheetApp.getActiveSpreadsheet().toast('Statistiky byly přepočítány.', 'SpinLab', 4);
+}
+
+function nastavitGeminiApiKlic() {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+  const hasExisting = Boolean(props.getProperty(PROP_GEMINI_KEY));
+  const promptText =
+    'Vlož svůj osobní Gemini API klíč z Google AI Studio (https://aistudio.google.com/apikey).\n' +
+    'Klíč se uloží pouze v této tabulce (nikdy se neposílá do prohlížeče ani na GitHub).\n' +
+    (hasExisting ? '\nAktuálně je klíč NASTAVEN. Prázdné pole a OK klíč vymaže.' : '');
+  const res = ui.prompt('SpinLab · Gemini API klíč', promptText, ui.ButtonSet.OK_CANCEL);
+  if (res.getSelectedButton() !== ui.Button.OK) return;
+  const val = String(res.getResponseText() || '').trim();
+  props.setProperty(PROP_GEMINI_KEY, val);
+  SpreadsheetApp.getActiveSpreadsheet().toast(
+    val ? 'Gemini API klíč byl uložen. Hlasový trenér v aplikaci je aktivní.' : 'Gemini API klíč byl vymazán.',
+    'SpinLab',
+    5
+  );
+}
+
+function nastavitGeminiModel() {
+  const ui = SpreadsheetApp.getUi();
+  const props = PropertiesService.getScriptProperties();
+  const cur = props.getProperty(PROP_GEMINI_MODEL) || DEFAULT_GEMINI_MODEL;
+  const res = ui.prompt(
+    'SpinLab · Model Gemini',
+    'Aktuální model: ' + cur + '\nDoporučený: gemini-2.5-flash (případně gemini-2.5-flash-lite nebo gemini-2.5-pro):',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (res.getSelectedButton() !== ui.Button.OK) return;
+  const val = String(res.getResponseText() || '').trim() || DEFAULT_GEMINI_MODEL;
+  props.setProperty(PROP_GEMINI_MODEL, val);
+  SpreadsheetApp.getActiveSpreadsheet().toast('Model Gemini nastaven na: ' + val, 'SpinLab', 4);
 }
 
 function vytvoritInstrukceGemini() {
@@ -264,11 +305,17 @@ function doPost(e) {
         revision: getRevision_(),
         pendingInboxCount: inbox.length,
         volnaId: computeVolnaId_(ss),
+        coachEnabled: Boolean(String(props.getProperty(PROP_GEMINI_KEY) || '').trim()),
+        coachModel: props.getProperty(PROP_GEMINI_MODEL) || DEFAULT_GEMINI_MODEL,
       });
     }
 
     if (action === 'pull') {
       return jsonOut_(handlePull_(ss));
+    }
+
+    if (action === 'coach') {
+      return jsonOut_(handleCoach_(ss, body, props));
     }
 
     const lock = LockService.getScriptLock();
@@ -522,6 +569,28 @@ function handlePull_(ss) {
 
 function handlePush_(ss, body) {
   const curRev = getRevision_();
+
+  // Idempotency check: if client retried after losing network reply, return cached result without duplicating rows!
+  if (body.batchOpId) {
+    const prevOp = lookupOpLog_(body.batchOpId);
+    if (prevOp) {
+      const liveData = readAllCanonical_(ss);
+      const liveHashes = computeCanonicalHashes_(liveData);
+      return {
+        ok: true,
+        idempotent: true,
+        revision: curRev,
+        idMap: prevOp.idMap || {},
+        volnaId: computeVolnaId_(ss),
+        currentHashes: liveHashes,
+        lastWrittenHashes: liveHashes,
+        sheetHash: fnvHash_(JSON.stringify(liveHashes)),
+        freshData: liveData,
+        inbox: readInbox_(ss),
+      };
+    }
+  }
+
   if (!body.force) {
     if (body.baseRevision === undefined || body.baseRevision === null || Number(body.baseRevision) !== curRev) {
       return {
@@ -531,32 +600,58 @@ function handlePush_(ss, body) {
         error: 'Tabulka má jinou revizi (' + curRev + '). Nejprve načti aktuální stav.',
       };
     }
-    if (body.expectedSheetHash) {
-      const liveHash = fnvHash_(JSON.stringify(computeCanonicalHashes_(readAllCanonical_(ss))));
-      if (liveHash !== body.expectedSheetHash) {
-        return {
-          ok: false,
-          conflict: true,
-          currentRevision: curRev,
-          error: 'Tabulka byla mezitím ručně upravena. Načti data znovu před uložením.',
-        };
-      }
-    }
   }
-  writeCanonicalData_(ss, body.data || {});
-  refreshStatistiky_(ss);
+
+  const prePushHashes = computeCanonicalHashes_(readAllCanonical_(ss));
+  const prePushSheetHash = fnvHash_(JSON.stringify(prePushHashes));
+  let idMap = {};
+
+  if (Array.isArray(body.ops)) {
+    const opRes = applyRowOps_(ss, body.ops, { force: Boolean(body.force) });
+    if (!opRes.ok) {
+      return opRes;
+    }
+    idMap = opRes.idMap || {};
+    if (opRes.katalogChanged) {
+      refreshStatistiky_(ss);
+    }
+  } else {
+    if (!body.force && body.expectedSheetHash && prePushSheetHash !== body.expectedSheetHash) {
+      return {
+        ok: false,
+        conflict: true,
+        currentRevision: curRev,
+        error: 'Tabulka byla mezitím ručně upravena. Načti data znovu před uložením.',
+      };
+    }
+    writeCanonicalData_(ss, body.data || {});
+    refreshStatistiky_(ss);
+  }
+
   const nextRev = bumpRevision_();
   const nextData = readAllCanonical_(ss);
   const nextHashes = computeCanonicalHashes_(nextData);
-  return {
+  saveRecordHashes_(nextHashes);
+  const nextSheetHash = fnvHash_(JSON.stringify(nextHashes));
+
+  if (body.batchOpId) {
+    recordOpLog_(body.batchOpId, { revision: nextRev, idMap: idMap });
+  }
+
+  const out = {
     ok: true,
     revision: nextRev,
+    idMap: idMap,
     volnaId: computeVolnaId_(ss),
     currentHashes: nextHashes,
     lastWrittenHashes: nextHashes,
-    sheetHash: fnvHash_(JSON.stringify(nextHashes)),
+    sheetHash: nextSheetHash,
     inbox: readInbox_(ss),
   };
+  if (body.expectedSheetHash && prePushSheetHash !== body.expectedSheetHash) {
+    out.freshData = nextData;
+  }
+  return out;
 }
 
 function resolveInboxTargets_(inbox, requested) {
@@ -628,8 +723,10 @@ function handleCommitInbox_(ss, body) {
     };
   }
 
-  // 0b. Guard against concurrent manual edits in canonical sheets before writing canonical data
-  if (!body.force && body.data && body.expectedSheetHash) {
+  const useRowOps = Array.isArray(body.ops);
+
+  // 0b. Guard against concurrent manual edits for legacy full-data writes (row-level ops check per-row hashes instead!)
+  if (!body.force && !useRowOps && body.data && body.expectedSheetHash) {
     const liveHash = fnvHash_(JSON.stringify(computeCanonicalHashes_(readAllCanonical_(ss))));
     if (liveHash !== body.expectedSheetHash) {
       return {
@@ -661,9 +758,22 @@ function handleCommitInbox_(ss, body) {
   const remainingInbox = liveInbox.filter(r => !archivedRowSet[r.rowNumber]);
   const holdResolved = resolveInboxTargets_(remainingInbox, holdReq);
 
-  // 2. Write canonical tables ONLY AFTER full inbox verification passed
-  if (body.data) {
+  // 2. Apply targeted row-level ops (or legacy whole-data fallback) ONLY AFTER inbox verification passed!
+  let idMap = {};
+  let katalogChanged = false;
+  if (useRowOps) {
+    if (body.ops.length > 0) {
+      const opRes = applyRowOps_(ss, body.ops, { force: Boolean(body.force) });
+      if (!opRes.ok) {
+        opRes.inbox = liveInbox;
+        return opRes;
+      }
+      idMap = opRes.idMap || {};
+      katalogChanged = Boolean(opRes.katalogChanged);
+    }
+  } else if (body.data) {
     writeCanonicalData_(ss, body.data);
+    katalogChanged = true;
   }
 
   // 3. Append to Archiv_zápisů BEFORE deleting from Nové_záznamy (safe against mid-step failure + idempotent)
@@ -709,23 +819,311 @@ function handleCommitInbox_(ss, body) {
     });
   }
 
-  refreshStatistiky_(ss);
+  if (katalogChanged) {
+    refreshStatistiky_(ss);
+  }
   const nextRev = bumpRevision_();
   const freshData = readAllCanonical_(ss);
   const freshHashes = computeCanonicalHashes_(freshData);
-  saveRecordHashes_(freshHashes);
+  // Only update lastWrittenHashes for rows we actually touched (preserve manual sheet edits on untouched rows!)
+  if (useRowOps) {
+    const prevWritten = loadRecordHashes_() || {};
+    const mergedWritten = Object.assign({}, prevWritten);
+    (body.ops || []).forEach(op => {
+      const finalId = (op.id && idMap[op.id]) ? idMap[op.id] : op.id;
+      const key = op.table + ':' + finalId;
+      if (op.op === 'delete') delete mergedWritten[key];
+      else if (freshHashes[key]) mergedWritten[key] = freshHashes[key];
+    });
+    saveRecordHashes_(mergedWritten);
+  } else {
+    saveRecordHashes_(freshHashes);
+  }
 
   return {
     ok: true,
     revision: nextRev,
+    idMap: idMap,
     archivedCount: archResolved.matched.length,
     skippedRows: [],
     volnaId: computeVolnaId_(ss),
     currentHashes: freshHashes,
-    lastWrittenHashes: freshHashes,
+    lastWrittenHashes: loadRecordHashes_() || freshHashes,
     sheetHash: fnvHash_(JSON.stringify(freshHashes)),
     inbox: readInbox_(ss),
   };
+}
+
+// ---------- Row-Level Delta Operations & Server-Authoritative IDs ----------
+
+const TABLE_META = {
+  profil:    { sheet: SHEETS.profil,    headers: HEADERS.profil,    idHeader: 'Klíč',     prefix: null },
+  cile:      { sheet: SHEETS.cile,      headers: HEADERS.cile,      idHeader: 'ID',       prefix: null },
+  katalog:   { sheet: SHEETS.katalog,   headers: HEADERS.katalog,   idHeader: 'Kód',      prefix: null },
+  plany:     { sheet: SHEETS.plany,     headers: HEADERS.plany,     idHeader: 'ID_bloku', prefix: null },
+  priprava:  { sheet: SHEETS.priprava,  headers: HEADERS.priprava,  idHeader: 'ID',       prefix: 'P'  },
+  treninky:  { sheet: SHEETS.treninky,  headers: HEADERS.treninky,  idHeader: 'ID',       prefix: 'TR', percentCol: 8 },
+  hodnoceni: { sheet: SHEETS.hodnoceni, headers: HEADERS.hodnoceni, idHeader: 'ID',       prefix: 'H',  topicLookupCol: 5 },
+  problemy:  { sheet: SHEETS.problemy,  headers: HEADERS.problemy,  idHeader: 'ID',       prefix: 'PR' },
+};
+
+function isLocalDraftId_(id) {
+  return /^L-(?:TR|PR|P|H)-/i.test(String(id || '').trim());
+}
+
+function loadOpLog_() {
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(PROP_OP_LOG);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function lookupOpLog_(batchOpId) {
+  const log = loadOpLog_();
+  return log[String(batchOpId)] || null;
+}
+
+function recordOpLog_(batchOpId, entry) {
+  const log = loadOpLog_();
+  log[String(batchOpId)] = { revision: entry.revision, idMap: entry.idMap || {}, ts: Date.now() };
+  const keys = Object.keys(log);
+  if (keys.length > 25) {
+    keys.sort((a, b) => (log[a].ts || 0) - (log[b].ts || 0));
+    keys.slice(0, keys.length - 25).forEach(k => { delete log[k]; });
+  }
+  PropertiesService.getScriptProperties().setProperty(PROP_OP_LOG, JSON.stringify(log));
+}
+
+function buildSheetRow_(headers, colPositions, lastCol, existingRow, rec, rowNum, opts) {
+  opts = opts || {};
+  const outRow = existingRow ? existingRow.slice() : new Array(lastCol).fill('');
+  while (outRow.length < lastCol) outRow.push('');
+  headers.forEach((h, colIdx) => {
+    const targetCol = colPositions[colIdx];
+    if (opts.topicLookupCol && colIdx + 1 === opts.topicLookupCol) {
+      outRow[targetCol] = '=IF(D' + rowNum + '="","",IFERROR(VLOOKUP(D' + rowNum + ',\'Katalog\'!$A$2:$C$300,3,FALSE),D' + rowNum + '))';
+      return;
+    }
+    const v = rec[h];
+    if (v === null || v === undefined) {
+      outRow[targetCol] = '';
+      return;
+    }
+    if (opts.percentCol && colIdx + 1 === opts.percentCol && v !== '') {
+      const rawStr = String(v).trim();
+      const hasPct = rawStr.indexOf('%') !== -1;
+      const num = Number(rawStr.replace('%', '').replace(',', '.'));
+      if (!isNaN(num)) {
+        outRow[targetCol] = hasPct ? num / 100 : (num > 1 ? num / 100 : num);
+        return;
+      }
+    }
+    outRow[targetCol] = v;
+  });
+  return outRow;
+}
+
+function inspectTableRows_(ss, tableKey) {
+  const meta = TABLE_META[tableKey];
+  let ws = ss.getSheetByName(meta.sheet);
+  if (!ws) {
+    ws = ss.insertSheet(meta.sheet);
+    ws.getRange(1, 1, 1, meta.headers.length).setValues([meta.headers]);
+  }
+  const lastCol = Math.max(ws.getLastColumn(), meta.headers.length);
+  const headerRow = ws.getRange(1, 1, 1, lastCol).getValues()[0].map(c => String(c || '').trim());
+  const colPositions = meta.headers.map((h, idx) => {
+    const found = headerRow.indexOf(h);
+    return found >= 0 ? found : idx;
+  });
+  const tz = ss.getSpreadsheetTimeZone();
+  const byId = {};
+  const lastRow = ws.getLastRow();
+  if (lastRow >= 2) {
+    const rawValues = ws.getRange(2, 1, lastRow - 1, lastCol).getValues();
+    for (let i = 0; i < rawValues.length; i++) {
+      const rawRow = rawValues[i];
+      if (rawRow.every(c => c === '' || c === null || c === undefined)) continue;
+      const obj = {};
+      meta.headers.forEach((h, idx) => {
+        obj[h] = formatCell_(rawRow[colPositions[idx]], tz);
+      });
+      const recId = String(obj[meta.idHeader] || '').trim();
+      if (!recId) continue;
+      byId[recId] = { rowNum: i + 2, rawRow: rawRow, obj: obj, hash: hashRecord_(tableKey, obj) };
+    }
+  }
+  return { ws: ws, meta: meta, lastCol: lastCol, colPositions: colPositions, byId: byId };
+}
+
+function applyRowOps_(ss, rawOps, opts) {
+  opts = opts || {};
+  const ops = (rawOps || []).map(o => ({
+    table: o.table,
+    op: o.op || 'upsert',
+    id: String(o.id || '').trim(),
+    row: o.row ? Object.assign({}, o.row) : null,
+    expectedRowHash: o.expectedRowHash || null,
+  })).filter(o => o.table && TABLE_META[o.table]);
+
+  if (!ops.length) return { ok: true, idMap: {}, katalogChanged: false };
+
+  // Phase 1: Inspect every touched sheet BEFORE writing a single cell
+  const tableState = {};
+  ops.forEach(o => {
+    if (!tableState[o.table]) tableState[o.table] = inspectTableRows_(ss, o.table);
+  });
+
+  // Phase 2: Per-row optimistic concurrency check (aborts cleanly with ZERO writes if target row changed!)
+  if (!opts.force) {
+    for (let i = 0; i < ops.length; i++) {
+      const o = ops[i];
+      if (o.op === 'create') continue;
+      const existing = tableState[o.table].byId[o.id];
+      if (o.expectedRowHash) {
+        if (existing && existing.hash !== o.expectedRowHash) {
+          return {
+            ok: false,
+            conflict: true,
+            currentRevision: getRevision_(),
+            conflictTable: o.table,
+            conflictId: o.id,
+            error: 'Řádek ' + o.id + ' byl mezitím změněn přímo v Google Tabulce. Načti data znovu.',
+          };
+        }
+        if (!existing && o.op === 'update') {
+          return {
+            ok: false,
+            conflict: true,
+            currentRevision: getRevision_(),
+            conflictTable: o.table,
+            conflictId: o.id,
+            error: 'Řádek ' + o.id + ' byl mezitím v Google Tabulce smazán. Načti data znovu.',
+          };
+        }
+      }
+    }
+  }
+
+  // Phase 3: Server-authoritative ID minting for all `create` ops (Pass 1: mint IDs; Pass 2: rewrite cross-refs)
+  const volna = computeVolnaId_(ss);
+  const counters = {
+    P: Number(volna.max.P) || 0,
+    TR: Number(volna.max.TR) || 0,
+    H: Number(volna.max.H) || 0,
+    PR: Number(volna.max.PR) || 0,
+  };
+  const pad4 = n => String(n).padStart(4, '0');
+  const reservedByTable = {};
+  const idMap = {};
+
+  ops.forEach(o => {
+    const st = tableState[o.table];
+    if (!reservedByTable[o.table]) reservedByTable[o.table] = {};
+    if (o.op !== 'create') {
+      o.finalId = o.id;
+      return;
+    }
+    const prefix = st.meta.prefix;
+    const existsAlready = Boolean(st.byId[o.id]) || Boolean(reservedByTable[o.table][o.id]);
+    if (prefix && (isLocalDraftId_(o.id) || !o.id || existsAlready)) {
+      let nextId;
+      do {
+        counters[prefix]++;
+        nextId = prefix + pad4(counters[prefix]);
+      } while (st.byId[nextId] || reservedByTable[o.table][nextId]);
+      if (o.id) idMap[o.id] = nextId;
+      o.finalId = nextId;
+      if (o.row) o.row[st.meta.idHeader] = nextId;
+      reservedByTable[o.table][nextId] = true;
+    } else {
+      o.finalId = o.id;
+      if (o.row && o.id) o.row[st.meta.idHeader] = o.id;
+      if (o.id) reservedByTable[o.table][o.id] = true;
+    }
+  });
+
+  // Pass 2: Rewrite all cross-references across the entire op batch using `idMap`
+  const mapKeys = Object.keys(idMap);
+  if (mapKeys.length) {
+    ops.forEach(o => {
+      if (!o.row) return;
+      if (o.table === 'priprava') {
+        if (o.row.ID_tréninku && idMap[o.row.ID_tréninku]) o.row.ID_tréninku = idMap[o.row.ID_tréninku];
+        if (o.row.Vazba_problém && idMap[o.row.Vazba_problém]) o.row.Vazba_problém = idMap[o.row.Vazba_problém];
+      } else if (o.table === 'treninky') {
+        if (o.row.ID_přípravy && idMap[o.row.ID_přípravy]) o.row.ID_přípravy = idMap[o.row.ID_přípravy];
+      } else if (o.table === 'hodnoceni') {
+        if (o.row.ID_tréninku && idMap[o.row.ID_tréninku]) o.row.ID_tréninku = idMap[o.row.ID_tréninku];
+      } else if (o.table === 'problemy') {
+        if (o.row.První_trénink && idMap[o.row.První_trénink]) o.row.První_trénink = idMap[o.row.První_trénink];
+        if (o.row.Vývoj) {
+          let hist = String(o.row.Vývoj);
+          mapKeys.forEach(oldId => {
+            if (hist.indexOf(oldId) !== -1) hist = hist.split(oldId).join(idMap[oldId]);
+          });
+          o.row.Vývoj = hist;
+        }
+      }
+    });
+  }
+
+  // Phase 4: Execute targeted row-level writes (NEVER calls clearContent on confirmed rows!)
+  const opsByTable = {};
+  ops.forEach(o => {
+    if (!opsByTable[o.table]) opsByTable[o.table] = [];
+    opsByTable[o.table].push(o);
+  });
+
+  Object.keys(opsByTable).forEach(tableKey => {
+    const st = tableState[tableKey];
+    const ws = st.ws;
+    const meta = st.meta;
+    const list = opsByTable[tableKey];
+    const appends = [];
+    const deleteRowNums = [];
+
+    list.forEach(o => {
+      const existing = st.byId[o.finalId];
+      if (o.op === 'delete') {
+        if (existing) deleteRowNums.push(existing.rowNum);
+        return;
+      }
+      if (!o.row) return;
+      if (existing) {
+        const rowValues = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, existing.rawRow, o.row, existing.rowNum, meta);
+        ws.getRange(existing.rowNum, 1, 1, st.lastCol).setValues([rowValues]);
+        if (meta.percentCol) {
+          ws.getRange(existing.rowNum, st.colPositions[meta.percentCol - 1] + 1, 1, 1).setNumberFormat('0%');
+        }
+        existing.rawRow = rowValues;
+      } else {
+        appends.push(o);
+      }
+    });
+
+    if (appends.length) {
+      const startRow = Math.max(2, ws.getLastRow() + 1);
+      const matrix = appends.map((o, idx) =>
+        buildSheetRow_(meta.headers, st.colPositions, st.lastCol, null, o.row, startRow + idx, meta)
+      );
+      ws.getRange(startRow, 1, matrix.length, st.lastCol).setValues(matrix);
+      if (meta.percentCol) {
+        ws.getRange(startRow, st.colPositions[meta.percentCol - 1] + 1, matrix.length, 1).setNumberFormat('0%');
+      }
+    }
+
+    if (deleteRowNums.length) {
+      const uniqueDesc = Array.from(new Set(deleteRowNums)).sort((a, b) => b - a);
+      uniqueDesc.forEach(r => ws.deleteRow(r));
+    }
+  });
+
+  return { ok: true, idMap: idMap, katalogChanged: Boolean(opsByTable.katalog) };
 }
 
 function writeCanonicalData_(ss, data) {
@@ -767,28 +1165,25 @@ function writeTable_(ss, sheetName, headers, records, opts) {
   const extraById = {};
   const lastRow = ws.getLastRow();
 
-  if (lastRow > 1) {
-    if (!hasExtraCols) {
-      ws.getRange(2, 1, lastRow - 1, headers.length).clearContent();
-    } else {
-      const existing = ws.getRange(2, 1, lastRow - 1, lastCol).getValues();
-      const tz = ss.getSpreadsheetTimeZone();
-      existing.forEach(r => {
-        const recId = formatCell_(r[idColPos], tz);
-        if (!recId) return;
-        const extras = {};
-        for (let cIdx = 0; cIdx < lastCol; cIdx++) {
-          if (!managedSet[cIdx] && r[cIdx] !== '' && r[cIdx] !== null && r[cIdx] !== undefined) {
-            extras[cIdx] = r[cIdx];
-          }
+  if (lastRow > 1 && hasExtraCols) {
+    const existing = ws.getRange(2, 1, lastRow - 1, lastCol).getValues();
+    const tz = ss.getSpreadsheetTimeZone();
+    existing.forEach(r => {
+      const recId = formatCell_(r[idColPos], tz);
+      if (!recId) return;
+      const extras = {};
+      for (let cIdx = 0; cIdx < lastCol; cIdx++) {
+        if (!managedSet[cIdx] && r[cIdx] !== '' && r[cIdx] !== null && r[cIdx] !== undefined) {
+          extras[cIdx] = r[cIdx];
         }
-        if (Object.keys(extras).length) extraById[recId] = extras;
-      });
-      // Clear all data rows cleanly; extra columns are re-attached by ID below
-      ws.getRange(2, 1, lastRow - 1, lastCol).clearContent();
-    }
+      }
+      if (Object.keys(extras).length) extraById[recId] = extras;
+    });
   }
-  if (!records.length) return;
+  if (!records.length) {
+    if (lastRow > 1) ws.getRange(2, 1, lastRow - 1, lastCol).clearContent();
+    return;
+  }
 
   const matrix = records.map((rec, idx) => {
     const rowNum = idx + 2;
@@ -825,10 +1220,16 @@ function writeTable_(ss, sheetName, headers, records, opts) {
     return outRow;
   });
 
+  // Write new values FIRST; delete trailing rows only AFTER setValues succeeds (crash-safe!)
   ws.getRange(2, 1, matrix.length, lastCol).setValues(matrix);
   if (opts.percentCol) {
     const pctTarget = colPositions[opts.percentCol - 1] + 1;
     ws.getRange(2, pctTarget, matrix.length, 1).setNumberFormat('0%');
+  }
+  if (lastRow > matrix.length + 1) {
+    for (let r = lastRow; r >= matrix.length + 2; r--) {
+      ws.deleteRow(r);
+    }
   }
 }
 
@@ -888,5 +1289,214 @@ function computeVolnaId_(ss) {
     H: 'H' + pad(maxByPrefix.H + 1),
     PR: 'PR' + pad(maxByPrefix.PR + 1),
     max: maxByPrefix,
+  };
+}
+
+// ---------- In-App Grounded Voice Coach (Gemini API) ----------
+
+function mergeVolnaId_(sheetVolna, clientVolna) {
+  const sm = (sheetVolna && sheetVolna.max) || {};
+  const cm = (clientVolna && clientVolna.max) || {};
+  const max = {
+    P: Math.max(Number(sm.P) || 0, Number(cm.P) || 0),
+    TR: Math.max(Number(sm.TR) || 0, Number(cm.TR) || 0),
+    H: Math.max(Number(sm.H) || 0, Number(cm.H) || 0),
+    PR: Math.max(Number(sm.PR) || 0, Number(cm.PR) || 0),
+  };
+  const pad = n => String(n).padStart(4, '0');
+  return {
+    P: 'P' + pad(max.P + 1),
+    TR: 'TR' + pad(max.TR + 1),
+    H: 'H' + pad(max.H + 1),
+    PR: 'PR' + pad(max.PR + 1),
+    max: max,
+  };
+}
+
+function buildCoachSystemPrompt_(context, volnaId) {
+  const rules = [
+    'Jsi osobní trenér stolního tenisu v aplikaci SpinLab. Mluvíš výhradně česky, stručně, věcně a prakticky.',
+    'DRŽ SE PŘÍSNĚ POSKYTNUTÝCH DAT HRÁČE. Nikdy nevymýšlej neexistující kódy témat, neexistující ID bloků ani smyšlenou historii.',
+    'PRAVIDLA HRÁČE A VYBAVENÍ:',
+    '- Hráč na vozíku (pravák). Sleduj jeho přesný profil (FH dlouhé čopy / tráva, BH hladký potah).',
+    '- ZÁSADNÍ PRAVIDLO PRO TRÁVU (FH): Po aktivním zatlačení dlouhými čopy nelze vynucovat ani předpokládat stejnou rotaci dalšího míče. Cvičení na aktivní FH končí zatlačením trávou nebo volnou dohrou a novou výměnou (nikdy neslibuj pevný nekonečný cyklus „→ znovu čop“).',
+    '- Cvičení mimo stůl (A, B): vždy respektuj zajištěný vozík, stabilní sed a přerušení při bolesti.',
+    'PRAVIDLA KONVERZACE:',
+    '- Pokud chybí klíčový údaj (např. délka tréninku v minutách, část dne u druhého tréninku, nebo potvrzení známky), zeptej se maximálně JEDNOU stručnou otázkou a pole `rows` nech prázdné `[]`.',
+    '- Když hráč žádá radu, přehled statistik nebo návrh tréninku, vycházej ze statistik, cílů, otevřených problémů a reálného katalogu cvičení.',
+    '- Pokud hráč poslal hlasovou nahrávku, vždy vyplň přesný český přepis do `transcript`.',
+    'PRAVIDLA PRO NÁVRH ŘÁDKŮ (`rows` ve formátu Nové_záznamy):',
+    '- Povolené `Akce`: "Nový" nebo "Oprava". Povolené `Typ`: "Plán", "Trénink", "Hodnocení", "Problém".',
+    '- Pro `Akce="Nový"` používej ID přesně od prvních volných ID: ' +
+      'Plán=' + volnaId.P + ', Trénink=' + volnaId.TR + ', Hodnocení=' + volnaId.H + ', Problém=' + volnaId.PR +
+      ' (při více nových záznamech téhož typu v jedné dávce je postupně zvyšuj o 1).',
+    '- Pro `Akce="Oprava"` použij PŘESNÉ existující ID z historie hráče a vyplň jen měněná pole (ostatní nech "").',
+    '- Více tréninků v jeden den: u každého řádku Trénink i Plán vždy vyplň `Část_dne` (Ráno / Dopoledne / Odpoledne / Večer) a každé Hodnocení / Problém napoj přes `ID_vazby` na konkrétní `TRxxxx`.',
+    '- Hodnocení Cvičení a Zápas vždy piš jako SAMOSTATNÉ řádky Hodnocení (`Situace`: "Cvičení" nebo "Zápas", `Známka`: "1" až "5" nebo "").',
+    '- Životní cyklus problému: nejprve zkontroluj `activeProblems` — pokud stejný problém už existuje, aktualizuj ho přes `Akce="Oprava"` s jeho existujícím `PRxxxx`. Příčinu bez potvrzení hráče nehádej (zapiš "Zatím neznámá"). Stav "Vyřešený" navrhni POUZE po výslovném potvrzení hráče ze zápasu (nikdy jen za známku ve cvičení).',
+    '- `Kód_tématu` musí být z `context.topics` (jinak nech ""). `ID_bloků` musí být z `context.blocks` oddělené čárkou.',
+    '- Pokud jen odpovídáš na dotaz bez požadavku něco zapsat nebo naplánovat, vrať `rows: []`.',
+  ].join('\n');
+
+  const safeCtx = Object.assign({}, context || {}, { volnaId: volnaId });
+  return rules + '\n\nAKTUÁLNÍ DATA HRÁČE (JSON):\n' + JSON.stringify(safeCtx);
+}
+
+function getCoachResponseSchema_() {
+  const rowProps = {};
+  HEADERS.nove.slice(0, 18).forEach(function(h) {
+    rowProps[h] = { type: 'STRING' };
+  });
+  return {
+    type: 'OBJECT',
+    properties: {
+      transcript: { type: 'STRING' },
+      reply: { type: 'STRING' },
+      followUpQuestion: { type: 'STRING' },
+      rows: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: rowProps,
+          required: ['Akce', 'Typ', 'ID'],
+        },
+      },
+    },
+    required: ['reply', 'rows'],
+  };
+}
+
+function sanitizeCoachRows_(rows) {
+  if (!Array.isArray(rows)) return [];
+  const allowedCols = HEADERS.nove.slice(0, 18);
+  const out = [];
+  rows.forEach(function(raw) {
+    if (!raw || typeof raw !== 'object') return;
+    const clean = {};
+    allowedCols.forEach(function(col) {
+      const v = raw[col];
+      clean[col] = v === null || v === undefined ? '' : String(v).trim();
+    });
+    if (!clean.Akce && !clean.Typ && !clean.ID) return;
+    out.push(clean);
+  });
+  return out;
+}
+
+function handleCoach_(ss, body, props) {
+  const apiKey = String(props.getProperty(PROP_GEMINI_KEY) || '').trim();
+  if (!apiKey) {
+    return {
+      ok: false,
+      coachMissingKey: true,
+      error: 'V Google Tabulce ještě není nastavený Gemini API klíč. Otevři Tabulku → menu SpinLab → Nastavit Gemini API klíč (hlasový trenér).',
+    };
+  }
+
+  const message = String(body.message || '').trim();
+  const audio = body.audio && body.audio.data ? body.audio : null;
+  if (!message && !audio) {
+    return { ok: false, error: 'Zadej zprávu nebo nahraj hlasovou poznámku.' };
+  }
+  if (audio && String(audio.data).length > 5500000) {
+    return { ok: false, error: 'Hlasová nahrávka je příliš dlouhá (max. cca 60 sekund). Zkus ji zkrátit.' };
+  }
+
+  const sheetVolna = computeVolnaId_(ss);
+  const mergedVolna = mergeVolnaId_(sheetVolna, body.context && body.context.volnaId);
+  const model = String(props.getProperty(PROP_GEMINI_MODEL) || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+
+  const contents = [];
+  const hist = Array.isArray(body.history) ? body.history.slice(-8) : [];
+  hist.forEach(function(turn) {
+    if (!turn || !turn.text) return;
+    const role = turn.role === 'model' ? 'model' : 'user';
+    contents.push({ role: role, parts: [{ text: String(turn.text) }] });
+  });
+
+  const userParts = [];
+  if (audio) {
+    const cleanMime = String(audio.mimeType || 'audio/webm').split(';')[0].trim() || 'audio/webm';
+    userParts.push({ inlineData: { mimeType: cleanMime, data: String(audio.data) } });
+  }
+  userParts.push({
+    text: message || 'Hráč poslal hlasovou zprávu v češtině. Přesně ji přepiš do pole transcript, stručně odpověz jako trenér a pokud hráč hlásí trénink, opravu, problém nebo chce plán, navrhni řádky do rows.',
+  });
+  contents.push({ role: 'user', parts: userParts });
+
+  const reqBody = {
+    systemInstruction: { parts: [{ text: buildCoachSystemPrompt_(body.context, mergedVolna) }] },
+    contents: contents,
+    generationConfig: {
+      temperature: 0.2,
+      responseMimeType: 'application/json',
+      responseSchema: getCoachResponseSchema_(),
+    },
+  };
+
+  const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
+  const resp = UrlFetchApp.fetch(endpoint, {
+    method: 'post',
+    contentType: 'application/json',
+    headers: { 'x-goog-api-key': apiKey },
+    payload: JSON.stringify(reqBody),
+    muteHttpExceptions: true,
+  });
+
+  const status = resp.getResponseCode();
+  const rawText = resp.getContentText();
+  if (status < 200 || status >= 300) {
+    let apiErr = '';
+    try {
+      const errObj = JSON.parse(rawText);
+      apiErr = errObj && errObj.error && errObj.error.message ? errObj.error.message : '';
+    } catch (e) {}
+    if (status === 401 || status === 403) {
+      return { ok: false, error: 'Neplatný Gemini API klíč (HTTP ' + status + '). Zkontroluj klíč v menu SpinLab → Nastavit Gemini API klíč.' };
+    }
+    if (status === 429) {
+      return { ok: false, error: 'Dočasně vyčerpán limit Gemini API (HTTP 429). Zkus to za chvilku.' };
+    }
+    return { ok: false, error: 'Chyba Gemini API (HTTP ' + status + ')' + (apiErr ? ': ' + apiErr : '.') };
+  }
+
+  let geminiJson;
+  try {
+    geminiJson = JSON.parse(rawText);
+  } catch (e) {
+    return { ok: false, error: 'Gemini API nevrátilo platný JSON.' };
+  }
+
+  const cand = geminiJson && geminiJson.candidates && geminiJson.candidates[0];
+  const parts = cand && cand.content && cand.content.parts ? cand.content.parts : [];
+  let textOut = parts.map(function(p) { return p.text || ''; }).join('').trim();
+  if (!textOut) {
+    return { ok: false, error: 'Gemini vrátilo prázdnou odpověď. Zkus dotaz přeformulovat.' };
+  }
+  textOut = textOut.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+
+  let parsed;
+  try {
+    parsed = JSON.parse(textOut);
+  } catch (e) {
+    return {
+      ok: true,
+      model: model,
+      transcript: '',
+      reply: textOut,
+      followUpQuestion: '',
+      rows: [],
+      volnaId: mergedVolna,
+    };
+  }
+
+  return {
+    ok: true,
+    model: model,
+    transcript: String(parsed.transcript || '').trim(),
+    reply: String(parsed.reply || '').trim(),
+    followUpQuestion: String(parsed.followUpQuestion || '').trim(),
+    rows: sanitizeCoachRows_(parsed.rows),
+    volnaId: mergedVolna,
   };
 }

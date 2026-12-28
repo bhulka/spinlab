@@ -1,4 +1,4 @@
-const CACHE_NAME = 'spinlab-v2-cache-3';
+const CACHE_NAME = 'spinlab-v2-cache-4';
 const CACHE_PREFIX = 'spinlab-';
 const APP_ASSETS = [
   './',
@@ -6,6 +6,7 @@ const APP_ASSETS = [
   './manifest.webmanifest',
   './css/styles.css',
   './js/app.js',
+  './js/coach.js',
   './js/default-data.js',
   './js/diagrams.js',
   './js/reconcile.js',

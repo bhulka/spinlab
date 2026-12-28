@@ -25,6 +25,10 @@ export const normalize = s =>
 
 export const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
+export const isLocalDraftId = id => /^L-(?:TR|PR|P|H)-/i.test(String(id || '').trim());
+export const makeLocalDraftId = prefix => `L-${String(prefix || 'X').toUpperCase()}-${uid()}`;
+export const displayId = id => (isLocalDraftId(id) ? 'Čeká na ID' : String(id || ''));
+
 export function parseDateString(raw) {
   const v = String(raw ?? '').trim();
   if (!v) return '';
@@ -100,6 +104,8 @@ export const PATHS = {
   cloud: 'M7 18H17A4 4 0 0 0 18 10.1A6 6 0 0 0 6.4 8.5A4.5 4.5 0 0 0 7 18Z',
   alert: 'M12 3 22 20H2ZM12 9V14M12 17.5V17.6',
   link: 'M10 14A4 4 0 0 0 15.7 14L18.5 11.2A4 4 0 0 0 12.8 5.5L11.5 6.8M14 10A4 4 0 0 0 8.3 10L5.5 12.8A4 4 0 0 0 11.2 18.5L12.5 17.2',
+  speaker: 'M11 5 6 9H2V15H6L11 19ZM15.5 8.5A5 5 0 0 1 15.5 15.5M18.5 5.5A9 9 0 0 1 18.5 18.5',
+  send: 'M22 2 11 13M22 2 15 22 11 13 2 9Z',
 };
 
 export const icon = (n, fill = false, cls = '') =>

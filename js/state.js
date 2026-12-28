@@ -9,6 +9,8 @@ import {
   PARTS_OF_DAY,
   PREP_STATUSES,
   PROBLEM_STATUSES,
+  isLocalDraftId,
+  makeLocalDraftId,
   nextPrefixedId,
   nowStamp,
   parseDateString,
@@ -45,7 +47,12 @@ export function createEmptyState(withPilot = false) {
       lastSyncAt: '',
       dirty: false,
       localCleared: false,
+      restoreMode: '',
       pilotLocalOnly: false,
+      coachEnabled: false,
+      coachModel: '',
+      currentHashes: null,
+      pendingBatchOpId: '',
       volnaId: null,
       baseSnapshot: null,
       lastUndoSnapshot: null,
@@ -212,7 +219,13 @@ export function restoreBackupState(parsed, currentSync = {}) {
 
   const restored = parsed.version === 1 ? migrateLegacyState(parsed) : normalizeState(parsed);
   if (!restored) throw new Error('Zálohu se nepodařilo převést.');
-  // Keep current live sync connection details intact and mark localCleared=true so older backup NEVER deletes newer remote rows!
+  const backupPilotIsolated = Boolean(parsed.sync?.pilotLocalOnly);
+  const sameSheet = Boolean(
+    (currentSync.sheetId && parsed.sync?.sheetId && parsed.sync.sheetId === currentSync.sheetId) ||
+    (currentSync.url && parsed.sync?.url && currentSync.url.trim() === parsed.sync.url.trim())
+  );
+  // Keep current live sync connection details intact, preserve pilot isolation, and use same-sheet restore mode
+  // so restoring an older backup NEVER deletes newer remote rows and NEVER duplicates existing IDs!
   restored.sync = {
     ...restored.sync,
     url: currentSync.url || restored.sync.url || '',
@@ -220,11 +233,15 @@ export function restoreBackupState(parsed, currentSync = {}) {
     sheetName: currentSync.sheetName || restored.sync.sheetName || '',
     sheetId: currentSync.sheetId || restored.sync.sheetId || '',
     sheetHash: currentSync.sheetHash || '',
+    coachEnabled: Boolean(currentSync.coachEnabled),
+    coachModel: currentSync.coachModel || '',
     revision: currentSync.revision || 0,
     baseSnapshot: null,
-    localCleared: true,
-    pilotLocalOnly: false,
-    dirty: true,
+    localCleared: !sameSheet,
+    restoreMode: sameSheet ? 'same-sheet' : (parsed.version === 1 ? 'legacy' : 'external'),
+    pilotLocalOnly: backupPilotIsolated,
+    pendingBatchOpId: '',
+    dirty: !backupPilotIsolated,
   };
   sortStateCollections(restored);
   return restored;
@@ -265,6 +282,12 @@ export function sortStateCollections(s) {
 }
 
 export function allocateId(state, prefix) {
+  // Server is the single source of truth for canonical IDs when connected to Google Sheets!
+  // Offline edits get collision-free local draft IDs (L-TR-..., L-H-..., L-PR-..., L-P-...)
+  // that the server atomically mints into sequential TRxxxx/Hxxxx/PRxxxx/Pxxxx on sync.
+  if (state?.sync?.url?.trim()) {
+    return makeLocalDraftId(prefix);
+  }
   const floor = state.sync?.volnaId?.max?.[prefix] || 0;
   let list = [];
   if (prefix === 'P') list = state.prepared.map(x => x.id);
@@ -272,6 +295,91 @@ export function allocateId(state, prefix) {
   else if (prefix === 'H') list = state.ratings.map(x => x.id);
   else if (prefix === 'PR') list = state.problems.map(x => x.id);
   return nextPrefixedId(prefix, list, floor);
+}
+
+/**
+ * Rewrites all local draft IDs across a state object according to the server-minted `idMap`.
+ */
+export function applyIdMapToState(state, idMap) {
+  if (!idMap || !Object.keys(idMap).length) return state;
+  const mapId = id => (id && idMap[id] ? idMap[id] : id);
+  const replaceInText = text => {
+    let out = String(text || '');
+    for (const [oldId, newId] of Object.entries(idMap)) {
+      if (out.includes(oldId)) out = out.split(oldId).join(newId);
+    }
+    return out;
+  };
+  for (const p of state.prepared || []) {
+    p.id = mapId(p.id);
+    p.trainingId = mapId(p.trainingId);
+    p.problemId = mapId(p.problemId);
+  }
+  for (const t of state.trainings || []) {
+    t.id = mapId(t.id);
+    t.prepId = mapId(t.prepId);
+  }
+  for (const r of state.ratings || []) {
+    r.id = mapId(r.id);
+    r.trainingId = mapId(r.trainingId);
+  }
+  for (const pr of state.problems || []) {
+    pr.id = mapId(pr.id);
+    pr.firstTrainingId = mapId(pr.firstTrainingId);
+    if (Array.isArray(pr.history)) pr.history = pr.history.map(replaceInText);
+  }
+  if (state.active?.prepId) state.active.prepId = mapId(state.active.prepId);
+  sortStateCollections(state);
+  return state;
+}
+
+/**
+ * Builds minimal row-level delta operations (`create` / `upsert` / `delete`) comparing
+ * `targetState` against `remoteState` (using `remoteHashes` for per-row optimistic concurrency).
+ * Only rows actually added, modified, or explicitly deleted are emitted!
+ */
+export function buildRowDeltaOps(remoteState, targetState, remoteHashes = null) {
+  const remotePayload = stateToSheetPayload(remoteState);
+  const targetPayload = stateToSheetPayload(targetState);
+  const rComputedHashes = computePayloadHashes(remotePayload);
+  const tComputedHashes = computePayloadHashes(targetPayload);
+  const liveRemoteHashes = remoteHashes || rComputedHashes;
+
+  const tables = [
+    { key: 'profil', idHeader: 'Klíč' },
+    { key: 'cile', idHeader: 'ID' },
+    { key: 'katalog', idHeader: 'Kód' },
+    { key: 'plany', idHeader: 'ID_bloku' },
+    { key: 'priprava', idHeader: 'ID' },
+    { key: 'treninky', idHeader: 'ID' },
+    { key: 'hodnoceni', idHeader: 'ID' },
+    { key: 'problemy', idHeader: 'ID' },
+  ];
+
+  const ops = [];
+  for (const { key, idHeader } of tables) {
+    const rMap = new Map((remotePayload[key] || []).map(r => [String(r[idHeader] || '').trim(), r]));
+    const tMap = new Map((targetPayload[key] || []).map(r => [String(r[idHeader] || '').trim(), r]));
+
+    // Creates and updates (compare against rComputedHashes so sanitized invalid cells aren't misdetected as local edits!)
+    for (const [id, row] of tMap.entries()) {
+      if (!id) continue;
+      const hashKey = `${key}:${id}`;
+      if (!rMap.has(id)) {
+        ops.push({ table: key, op: 'create', id, row, expectedRowHash: null });
+      } else if (tComputedHashes[hashKey] !== rComputedHashes[hashKey]) {
+        ops.push({ table: key, op: 'update', id, row, expectedRowHash: liveRemoteHashes[hashKey] || null });
+      }
+    }
+
+    // Explicit deletions (present in remoteState, absent in targetState)
+    for (const [id] of rMap.entries()) {
+      if (!id || tMap.has(id)) continue;
+      const hashKey = `${key}:${id}`;
+      ops.push({ table: key, op: 'delete', id, row: null, expectedRowHash: liveRemoteHashes[hashKey] || null });
+    }
+  }
+  return ops;
 }
 
 // ---------- Canonical Content Hashing (matches Code.gs 1:1) ----------

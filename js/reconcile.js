@@ -7,9 +7,9 @@ import {
   parseDateString,
   parsePercent,
 } from './utils.js';
-import { sortStateCollections } from './state.js';
+import { allocateId, buildRowDeltaOps, sortStateCollections } from './state.js';
 
-const INBOX_HEADERS = [
+export const INBOX_HEADERS = [
   'Akce', 'Typ', 'ID', 'ID_vazby', 'Datum', 'Část_dne',
   'Minuty', 'Pro_sparinga', 'Zápasy', 'Kód_tématu', 'Situace', 'Známka',
   'ID_bloků', 'Poznámka', 'Upřesnění', 'Příčina', 'Ověření', 'Stav_problému',
@@ -147,6 +147,9 @@ export function reconcileInbox(currentState, rawRows) {
   );
 
   const stamp = nowStamp();
+  // Track parent IDs from this batch that were held in needsReview (e.g. colliding Nový TR0007)
+  // so dependent Hodnocení/Problém/Plán rows in the same batch are NEVER silently attached to an unrelated existing row!
+  const heldParentIds = new Set();
 
   for (const { raw, row } of indexed) {
     const issues = [];
@@ -199,6 +202,9 @@ export function reconcileInbox(currentState, rawRows) {
 
     // If base validation failed, stop right here for manual review
     if (issues.length) {
+      if (row.Akce === 'Nový' && row.ID && ['Trénink', 'Problém', 'Plán'].includes(row.Typ)) {
+        heldParentIds.add(row.ID);
+      }
       needsReview.push(makeReviewItem(raw, row, {
         kind: 'error',
         title: `${row.Typ || 'Záznam'} ${row.ID || ''}`.trim(),
@@ -254,9 +260,11 @@ export function reconcileInbox(currentState, rawRows) {
         };
 
         if (issues.length || warnings.length) {
+          heldParentIds.add(row.ID);
           needsReview.push(makeReviewItem(raw, row, {
             kind: existing ? 'duplicate' : 'warning',
             title: `Nový trénink ${row.ID} · ${parsedDate || '?'}`,
+            targetSummary: existing ? `Existující ${trainingLabel(nextState, existing.id)}` : '',
             reasons: [...issues, ...warnings],
             proposed: record,
             diffs: [],
@@ -329,8 +337,12 @@ export function reconcileInbox(currentState, rawRows) {
         if (!row.ID_vazby) {
           issues.push('Hodnocení musí mít vyplněné ID_vazby (ID tréninku TRxxxx).');
         }
-        const parentTr = nextState.trainings.find(t => t.id === row.ID_vazby);
-        if (row.ID_vazby && !parentTr) {
+        const parentHeld = Boolean(row.ID_vazby && heldParentIds.has(row.ID_vazby));
+        if (parentHeld) {
+          issues.push(`Navázaný trénink ${row.ID_vazby} z téže dávky je v konfliktu a čeká na kontrolu — hodnocení nelze přiřadit k jinému tréninku.`);
+        }
+        const parentTr = !parentHeld ? nextState.trainings.find(t => t.id === row.ID_vazby) : null;
+        if (row.ID_vazby && !parentHeld && !parentTr) {
           issues.push(`Navázaný trénink ${row.ID_vazby} neexistuje (nebo čeká na kontrolu).`);
         }
         if (parentTr && parsedDate && parentTr.date && parsedDate !== parentTr.date) {
@@ -453,8 +465,12 @@ export function reconcileInbox(currentState, rawRows) {
 
       if (row.Akce === 'Nový') {
         if (existing) issues.push(`Problém ${row.ID} už existuje.`);
-        const parentTr = row.ID_vazby ? nextState.trainings.find(t => t.id === row.ID_vazby) : null;
-        if (row.ID_vazby && !parentTr) {
+        const parentHeld = Boolean(row.ID_vazby && heldParentIds.has(row.ID_vazby));
+        if (parentHeld) {
+          issues.push(`Navázaný trénink ${row.ID_vazby} z téže dávky čeká na kontrolu.`);
+        }
+        const parentTr = (!parentHeld && row.ID_vazby) ? nextState.trainings.find(t => t.id === row.ID_vazby) : null;
+        if (row.ID_vazby && !parentHeld && !parentTr) {
           issues.push(`Navázaný trénink ${row.ID_vazby} neexistuje (nebo čeká na kontrolu).`);
         }
         if (!row.Poznámka) issues.push('Novému problému chybí popis zjištění (sloupec Poznámka).');
@@ -494,6 +510,7 @@ export function reconcileInbox(currentState, rawRows) {
         };
 
         if (issues.length) {
+          heldParentIds.add(row.ID);
           needsReview.push(makeReviewItem(raw, row, {
             kind: wantsClose ? 'close_problem' : 'warning',
             title: `Nový problém ${row.ID} · ${topicName(nextState, row.Kód_tématu)}`,
@@ -606,7 +623,9 @@ export function reconcileInbox(currentState, rawRows) {
         if (!parsedBlocks.length && !row.Poznámka) {
           issues.push('Návrh tréninku musí uvést alespoň ID bloku nebo zadání v poznámce.');
         }
-        if (row.ID_vazby && !nextState.problems.some(p => p.id === row.ID_vazby)) {
+        if (row.ID_vazby && heldParentIds.has(row.ID_vazby)) {
+          issues.push(`Navázaný problém ${row.ID_vazby} z téže dávky čeká na kontrolu.`);
+        } else if (row.ID_vazby && !nextState.problems.some(p => p.id === row.ID_vazby)) {
           warnings.push(`Navázaný problém ${row.ID_vazby} nebyl nalezen.`);
         }
         // Check if topic matches single block when both are given
@@ -771,12 +790,15 @@ export function applyReviewDecision(currentState, reviewItem, decision) {
         fingerprint: reviewItem.fingerprint,
         result: 'Zamítnuto',
         reason: (reviewItem.reasons || []).join(' '),
+        ops: [],
       },
     };
   }
 
   // decision === 'approve'
   const { akce, typ, id, diffs = [], proposed } = reviewItem;
+  let reallocatedId = null;
+
   if (akce === 'Oprava') {
     if (typ === 'Trénink') {
       const t = nextState.trainings.find(x => x.id === id);
@@ -792,29 +814,44 @@ export function applyReviewDecision(currentState, reviewItem, decision) {
       if (p) applyDiffsToObject(p, diffs, stamp);
     }
   } else if (akce === 'Nový' && proposed) {
-    if (typ === 'Trénink') {
-      nextState.trainings = nextState.trainings.filter(x => x.id !== proposed.id);
-      nextState.trainings.push({ ...proposed, updatedAt: stamp });
-    } else if (typ === 'Hodnocení') {
-      nextState.ratings = nextState.ratings.filter(x => x.id !== proposed.id);
-      nextState.ratings.push({ ...proposed, updatedAt: stamp });
-    } else if (typ === 'Problém') {
-      nextState.problems = nextState.problems.filter(x => x.id !== proposed.id);
-      nextState.problems.push({ ...proposed, updatedAt: stamp });
-    } else if (typ === 'Plán') {
-      nextState.prepared = nextState.prepared.filter(x => x.id !== proposed.id);
-      nextState.prepared.push({ ...proposed, updatedAt: stamp });
+    // NEVER overwrite an existing record when approving Akce='Nový'!
+    // If the proposed ID already exists, allocate a fresh non-colliding ID and keep BOTH records!
+    const prefixMap = { Trénink: 'TR', Hodnocení: 'H', Problém: 'PR', Plán: 'P' };
+    const colMap = { Trénink: 'trainings', Hodnocení: 'ratings', Problém: 'problems', Plán: 'prepared' };
+    const colKey = colMap[typ];
+    if (colKey) {
+      const copy = { ...structuredClone(proposed), updatedAt: stamp };
+      const collides = nextState[colKey].some(x => x.id === copy.id);
+      if (collides) {
+        const freshId = allocateId(nextState, prefixMap[typ]);
+        reallocatedId = { from: copy.id, to: freshId };
+        copy.id = freshId;
+        // Re-link any pending sibling reviews from the same colliding batch to the new ID!
+        for (const sib of nextState.sync?.pendingReviews || []) {
+          if (sib.reviewId === reviewItem.reviewId) continue;
+          if (sib.row?.ID_vazby === reallocatedId.from) sib.row.ID_vazby = freshId;
+          if (sib.proposed?.trainingId === reallocatedId.from) sib.proposed.trainingId = freshId;
+          if (sib.proposed?.firstTrainingId === reallocatedId.from) sib.proposed.firstTrainingId = freshId;
+          if (sib.proposed?.problemId === reallocatedId.from) sib.proposed.problemId = freshId;
+        }
+      }
+      nextState[colKey].push(copy);
     }
   }
 
   sortStateCollections(nextState);
+  // Compute ONLY the exact minimal row-level delta ops produced by THIS single review decision!
+  const reviewOps = buildRowDeltaOps(currentState, nextState, currentState.sync?.currentHashes || null);
+
   return {
     nextState,
+    reallocatedId,
     archiveEntry: {
       rowNumber: reviewItem.rowNumber,
       fingerprint: reviewItem.fingerprint,
       result: 'Převzato po kontrole',
       reason: (reviewItem.reasons || []).join(' '),
+      ops: reviewOps,
     },
   };
 }
