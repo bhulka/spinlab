@@ -1,7 +1,10 @@
 /**
+ * @OnlyCurrentDoc
+ *
  * SpinLab v2 — Google Apps Script Web App API
  *
  * Vlož tento kód do Google Tabulky přes Rozšíření -> Apps Script.
+ * Anotace @OnlyCurrentDoc omezuje oprávnění skriptu VÝHRADNĚ na tuto jednu tabulku.
  * Po uložení spusť jednou funkci `inicializujSpinLab` (nebo klikni na menu
  * "SpinLab -> Zobrazit tajný klíč") a poté skript nasaď jako Webovou aplikaci:
  *   - Spustit jako: Já

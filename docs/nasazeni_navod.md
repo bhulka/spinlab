@@ -3,11 +3,11 @@
 ## Část A: Google Tabulka a Apps Script (cca 5 minut)
 
 1. **Nahraj sešit na Google Disk:**
-   - Pro testování nahraj `sheets/SpinLab_v2_Pilot.xlsx` (po otestování stejným postupem nasadíš `sheets/SpinLab_v2_Ostry.xlsx`).
+   - Pokud chceš jet rovnou naostro bez dvojího nastavování, nahraj [SpinLab_v2_Ostry.xlsx](../sheets/SpinLab_v2_Ostry.xlsx) (nebo pro pískoviště s modelovou historií `SpinLab_v2_Pilot.xlsx`).
    - Soubor na Google Disku otevři a zvol **Soubor → Uložit jako Tabulky Google** (důležité: Apps Script a Gemini vyžadují nativní formát Google Tabulek, nikoli surové `.xlsx`).
 2. **Vlož Apps Script:**
    - V Google Tabulce otevři **Rozšíření → Apps Script**.
-   - Smaž výchozí obsah `Code.gs` a vlož celý obsah souboru `apps-script/Code.gs`.
+   - Smaž výchozí obsah `Code.gs` a vlož celý obsah souboru `apps-script/Code.gs` (včetně `/** @OnlyCurrentDoc */` na prvním řádku — to omezí přístup Googlu pouze na tuto jedinou tabulku).
    - Klikni na ikonu uložení (**Ctrl+S**).
 3. **Vygeneruj tajný klíč:**
    - V horní liště Apps Script editoru vyber funkci `inicializujSpinLab` a klikni na **Spustit**.
