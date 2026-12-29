@@ -488,7 +488,7 @@ export function renderSettingsModal(S) {
         </div>
         <p class="meta">Vyčištění lokální kopie nemaže historii v Google Tabulce (při další synchronizaci se sloučí bez ztráty dat).</p>
       </div>
-      <div class="meta">SpinLab PWA · verze 2.3 (řádková synchronizace + hlasový trenér)</div>`,
+      <div class="meta">SpinLab PWA · verze 2.4 (řádková synchronizace + hlasový trenér)</div>`,
     foot: btn('close', 'Zavřít'),
   };
 }

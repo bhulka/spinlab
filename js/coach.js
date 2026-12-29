@@ -148,16 +148,33 @@ export function buildCoachContext(state) {
  */
 export function coachRowsToInboxFormat(rows) {
   if (!Array.isArray(rows)) return [];
+  const emptyJunk = /^(?:-|–|—|n\/a|null|none|neuvedeno|prázdné|prazdne|\(prázdné\))$/i;
   const out = [];
   rows.forEach((raw, idx) => {
     if (!raw || typeof raw !== 'object') return;
     const obj = { rowNumber: 0, fingerprint: '', fromTsv: true, fromCoach: true, cells: [] };
     INBOX_HEADERS.forEach(h => {
-      const val = h === 'Stav_zpracování' ? '' : String(raw[h] ?? '').trim();
-      obj[h] = val;
-      obj.cells.push(val);
+      const s = h === 'Stav_zpracování' ? '' : String(raw[h] ?? '').trim();
+      obj[h] = emptyJunk.test(s) ? '' : s;
     });
     if (!obj.Akce && !obj.Typ && !obj.ID) return;
+    // Client-side mirror guard: never let non-percentage text in Pro_sparinga break Plán/Hodnocení/Problém!
+    if (obj.Typ === 'Plán') {
+      if (obj.Pro_sparinga) {
+        if (!/^\d+(?:[.,]\d+)?\s*%?$/.test(obj.Pro_sparinga)) {
+          obj.Poznámka = obj.Poznámka ? `${obj.Poznámka} ${obj.Pro_sparinga}` : obj.Pro_sparinga;
+        }
+        obj.Pro_sparinga = '';
+      }
+      obj.Zápasy = '';
+      obj.Známka = '';
+    } else if (obj.Typ === 'Hodnocení' || obj.Typ === 'Problém') {
+      obj.Pro_sparinga = '';
+      obj.Zápasy = '';
+      obj.Minuty = '';
+      obj.Část_dne = '';
+    }
+    obj.cells = INBOX_HEADERS.map(h => obj[h]);
     obj.fingerprint = `coach:${idx}:${obj.cells.slice(0, 18).join('|')}`;
     out.push(obj);
   });

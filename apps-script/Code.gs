@@ -1335,6 +1335,8 @@ function buildCoachSystemPrompt_(context, volnaId) {
     '- Hodnocení Cvičení a Zápas vždy piš jako SAMOSTATNÉ řádky Hodnocení (`Situace`: "Cvičení" nebo "Zápas", `Známka`: "1" až "5" nebo "").',
     '- Životní cyklus problému: nejprve zkontroluj `activeProblems` — pokud stejný problém už existuje, aktualizuj ho přes `Akce="Oprava"` s jeho existujícím `PRxxxx`. Příčinu bez potvrzení hráče nehádej (zapiš "Zatím neznámá"). Stav "Vyřešený" navrhni POUZE po výslovném potvrzení hráče ze zápasu (nikdy jen za známku ve cvičení).',
     '- `Kód_tématu` musí být z `context.topics` (jinak nech ""). `ID_bloků` musí být z `context.blocks` oddělené čárkou.',
+    '- POZOR NA SLOUPEC `Pro_sparinga`: znamená VÝHRADNĚ procentuální podíl času pro sparinga u `Typ="Trénink"` (např. `"50%"`, jinak VŽDY `""`)! U `Typ="Plán"`, `Typ="Hodnocení"` a `Typ="Problém"` musí být `Pro_sparinga` i `Zápasy` VŽDY prázdné `""`. Textové zadání pro sparinga u `Typ="Plán"` patří VÝHRADNĚ do sloupce `Poznámka`!',
+    '- Pokud některé pole nepoužíváš, nech ho PRÁZDNÉ `""` (nikdy nepiš `"-"`, `"N/A"`, `"neuvedeno"`).',
     '- Pokud jen odpovídáš na dotaz bez požadavku něco zapsat nebo naplánovat, vrať `rows: []`.',
   ].join('\n');
 
@@ -1369,15 +1371,41 @@ function getCoachResponseSchema_() {
 function sanitizeCoachRows_(rows) {
   if (!Array.isArray(rows)) return [];
   const allowedCols = HEADERS.nove.slice(0, 18);
+  const emptyJunk = /^(?:-|–|—|n\/a|null|none|neuvedeno|prázdné|prazdne|\(prázdné\))$/i;
   const out = [];
   rows.forEach(function(raw) {
     if (!raw || typeof raw !== 'object') return;
     const clean = {};
     allowedCols.forEach(function(col) {
       const v = raw[col];
-      clean[col] = v === null || v === undefined ? '' : String(v).trim();
+      const str = v === null || v === undefined ? '' : String(v).trim();
+      clean[col] = emptyJunk.test(str) ? '' : str;
     });
     if (!clean.Akce && !clean.Typ && !clean.ID) return;
+
+    // Guard against Gemini mistaking `Pro_sparinga` (percentage share) for sparring drill instructions on Plán rows!
+    if (clean.Typ === 'Plán') {
+      if (clean.Pro_sparinga) {
+        if (!/^\d+(?:[.,]\d+)?\s*%?$/.test(clean.Pro_sparinga)) {
+          clean.Poznámka = clean.Poznámka
+            ? clean.Poznámka + ' ' + clean.Pro_sparinga
+            : clean.Pro_sparinga;
+        }
+        clean.Pro_sparinga = '';
+      }
+      clean.Zápasy = '';
+      clean.Známka = '';
+    } else if (clean.Typ === 'Hodnocení' || clean.Typ === 'Problém') {
+      clean.Pro_sparinga = '';
+      clean.Zápasy = '';
+      clean.Minuty = '';
+      clean.Část_dne = '';
+    } else if (clean.Typ === 'Trénink' && clean.Pro_sparinga) {
+      if (!/^\d+(?:[.,]\d+)?\s*%?$/.test(clean.Pro_sparinga)) {
+        clean.Pro_sparinga = '';
+      }
+    }
+
     out.push(clean);
   });
   return out;

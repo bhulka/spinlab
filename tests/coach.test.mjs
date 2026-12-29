@@ -183,6 +183,31 @@ test('previewCoachProposal dry-runs clean rows vs poloautomat-held edits without
   assert.ok(coachRowsToInboxFormat(rows).every(r => r.fromTsv === true));
 });
 
+test('coachRowsToInboxFormat and Code.gs sanitizeCoachRows_ rescue text put into Pro_sparinga on Plán rows', () => {
+  const s = ready();
+  const dirtyRows = [
+    {
+      Akce: 'Nový',
+      Typ: 'Plán',
+      ID: 'P0002',
+      ID_vazby: 'PR0003',
+      Datum: '2026-12-30',
+      Část_dne: 'Odpoledne',
+      Minuty: '15',
+      Pro_sparinga: 'Podání spodní rotací do FH, po zatlačení trávou volná dohra.',
+      Zápasy: 'Ne',
+      Kód_tématu: 'FH3',
+      ID_bloků: 'T1-05',
+      Poznámka: '',
+    },
+  ];
+  const prev = previewCoachProposal(s, dirtyRows);
+  assert.equal(prev.needsReview.length, 0, JSON.stringify(prev.needsReview));
+  assert.equal(prev.autoAccepted.length, 1);
+  const p2 = prev.nextState.prepared.find(x => x.id === 'P0002');
+  assert.ok(p2.sparringHint.includes('Podání spodní rotací do FH'));
+});
+
 test('Code.gs coach endpoint enforces secret API key privacy, sends x-goog-api-key header, and handles audio + schema', async t => {
   const api = simulateCoachServer(t);
   const s = online(ready());
