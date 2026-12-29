@@ -350,9 +350,9 @@ function makeInvalidKeySet(issues) {
   return set;
 }
 
-function makeDeterministicBatchOpId(ops) {
+function makeDeterministicBatchOpId(baseRevision, ops) {
   const sig = ops.map(o => [o.table, o.op, o.id, o.row || null]);
-  return `b_${fnvHash(JSON.stringify(sig))}`;
+  return `b_${baseRevision}_${fnvHash(JSON.stringify(sig))}`;
 }
 
 /**
@@ -384,6 +384,20 @@ export async function syncWithSheet(state, { forcePush = false, allowRevisionMer
 
   // Step 1: Always pull authoritative server state first
   const pullRes = await postApi(url, { token, action: 'pull' });
+
+  // Step 1b: Protocol capability check — NEVER write ops to an older Apps Script that doesn't support rowOps!
+  const supportsRowOps = Boolean(pullRes.capabilities?.rowOps || Number(pullRes.version) >= 3);
+  if (!supportsRowOps) {
+    return {
+      conflict: true,
+      upgradeRequired: true,
+      currentRevision: pullRes.revision,
+      message: 'Apps Script v Google Tabulce má starší verzi (API v2 bez řádkových zápisů). Zkopíruj aktuální apps-script/Code.gs a nasaď Novou verzi, tvoje místní data zůstala v bezpečí.',
+      autoAccepted: [],
+      pendingReviews: [],
+      state,
+    };
+  }
 
   // Step 2: Sheet identity guard
   if (!forcePush && state.sync.sheetId && pullRes.sheetId && pullRes.sheetId !== state.sync.sheetId) {
@@ -481,6 +495,7 @@ export async function syncWithSheet(state, { forcePush = false, allowRevisionMer
     sheetName: pullRes.sheetName || state.sync.sheetName,
     sheetId: pullRes.sheetId || state.sync.sheetId || '',
     sheetHash: currentSheetHash,
+    serverCapabilities: pullRes.capabilities || { rowOps: true },
     currentHashes,
     volnaId: pullRes.volnaId || state.sync.volnaId,
     dirty: false,
@@ -490,10 +505,27 @@ export async function syncWithSheet(state, { forcePush = false, allowRevisionMer
     pendingBatchOpId: '',
   };
 
+  let mergedIdMap = {};
+
   // Step 6: Push ONLY targeted row-level delta ops (NEVER rewrites untouched rows or invalid cells!)
   if (needsPush) {
     const rawOps = forcePush ? null : buildRowDeltaOps(remoteState, working, currentHashes);
+    const blockedOps = rawOps ? rawOps.filter(o => invalidRowKeys.has(`${o.table}:${o.id}`)) : [];
     const safeOps = rawOps ? rawOps.filter(o => !invalidRowKeys.has(`${o.table}:${o.id}`)) : null;
+
+    // If a row that the user explicitly modified locally currently has an invalid cell in Google Sheets,
+    // STOP and keep local edits dirty until the invalid cell is fixed in Sheets (NEVER silently drop local edits!)
+    if (!forcePush && blockedOps.length > 0) {
+      return {
+        conflict: true,
+        currentRevision: pullRes.revision,
+        message: 'Upravený záznam má v Google Tabulce neplatnou buňku — nejprve ji oprav v Tabulce. Tvoje místní úprava zůstala uložená.',
+        autoAccepted: [],
+        pendingReviews: validationReviews,
+        validationIssues: validation.issues,
+        state,
+      };
+    }
 
     if (forcePush || (safeOps && safeOps.length > 0)) {
       const pushPayload = forcePush
@@ -509,7 +541,7 @@ export async function syncWithSheet(state, { forcePush = false, allowRevisionMer
             action: 'push',
             baseRevision: pullRes.revision,
             expectedSheetHash: currentSheetHash,
-            batchOpId: makeDeterministicBatchOpId(safeOps),
+            batchOpId: makeDeterministicBatchOpId(pullRes.revision, safeOps),
             force: false,
             ops: safeOps,
           };
@@ -527,6 +559,7 @@ export async function syncWithSheet(state, { forcePush = false, allowRevisionMer
       }
 
       if (pushRes.idMap && Object.keys(pushRes.idMap).length) {
+        mergedIdMap = { ...mergedIdMap, ...pushRes.idMap };
         applyIdMapToState(working, pushRes.idMap);
       }
       if (pushRes.freshData) {
@@ -582,6 +615,7 @@ export async function syncWithSheet(state, { forcePush = false, allowRevisionMer
 
       working = rec.nextState;
       if (commitRes.idMap && Object.keys(commitRes.idMap).length) {
+        mergedIdMap = { ...mergedIdMap, ...commitRes.idMap };
         applyIdMapToState(working, commitRes.idMap);
       }
       working.sync.revision = commitRes.revision;
@@ -607,7 +641,11 @@ export async function syncWithSheet(state, { forcePush = false, allowRevisionMer
     }
   }
 
-  working.sync.pendingReviews = pendingReviews;
+  // Preserve any undecided local reviews (from in-app coach or manual TSV paste) across remote syncs!
+  const localPendingReviews = (state.sync.pendingReviews || []).filter(r => r.fromTsv || r.fromCoach);
+  const allPendingReviews = [...localPendingReviews, ...pendingReviews];
+
+  working.sync.pendingReviews = allPendingReviews;
   working.sync.lastAutoSummary = autoAccepted;
   working.sync.baseSnapshot = extractCanonicalSnapshot(working);
   working.sync.lastUndoSnapshot = isCleanInitialPull ? null : undoSnapshot;
@@ -616,8 +654,9 @@ export async function syncWithSheet(state, { forcePush = false, allowRevisionMer
   return {
     conflict: false,
     state: working,
+    idMap: mergedIdMap,
     autoAccepted,
-    pendingReviews,
+    pendingReviews: allPendingReviews,
     validationIssues: validation.issues,
   };
 }
@@ -660,6 +699,7 @@ export async function commitReviewToSheet(state, archiveEntry) {
     force: false,
     archiveRows: [archiveEntry],
     holdRows: [],
+    relinkInbox: archiveEntry.relinkInbox || null,
   };
   if (isRejection || hasRowOps) {
     reqPayload.ops = ops;
@@ -693,7 +733,22 @@ export async function commitReviewToSheet(state, archiveEntry) {
 
   next.sync.revision = res.revision;
   next.sync.volnaId = res.volnaId || next.sync.volnaId;
-  if (res.currentHashes) next.sync.currentHashes = res.currentHashes;
+  // Update currentHashes ONLY for rows committed by THIS review so stale preview cards for OTHER
+  // pending reviews can NEVER inherit a newer remote hash without showing the updated value to the player!
+  if (res.currentHashes) {
+    const keptHashes = { ...(next.sync.currentHashes || {}) };
+    if (hasRowOps) {
+      for (const op of ops || []) {
+        const finalId = (op.id && idMap[op.id]) ? idMap[op.id] : op.id;
+        const key = `${op.table}:${finalId}`;
+        if (op.op === 'delete') delete keptHashes[key];
+        else if (res.currentHashes[key]) keptHashes[key] = res.currentHashes[key];
+      }
+      next.sync.currentHashes = keptHashes;
+    } else {
+      next.sync.currentHashes = res.currentHashes;
+    }
+  }
   if (res.sheetHash) next.sync.sheetHash = res.sheetHash;
   next.sync.lastSyncAt = nowStamp();
 
@@ -712,9 +767,16 @@ export async function commitReviewToSheet(state, archiveEntry) {
   }
 
   if (Array.isArray(res.inbox) && Array.isArray(next.sync.pendingReviews)) {
+    const relinkFrom = archiveEntry.relinkInbox?.from;
+    const relinkTo = archiveEntry.relinkInbox?.to ? (idMap[archiveEntry.relinkInbox.to] || archiveEntry.relinkInbox.to) : null;
     next.sync.pendingReviews = next.sync.pendingReviews.map(rev => {
-      const match = res.inbox.find(r => r.fingerprint === rev.fingerprint);
-      return match ? { ...rev, rowNumber: match.rowNumber } : rev;
+      if (rev.fromTsv || rev.fromCoach || rev.fromCanonical) return rev;
+      let match = res.inbox.find(r => r.fingerprint === rev.fingerprint);
+      // If server persisted relinked ID_vazby onto a held child row, refresh its fingerprint + rowNumber cleanly!
+      if (!match && relinkFrom && relinkTo && rev.id) {
+        match = res.inbox.find(r => r.ID === rev.id && r.Typ === rev.typ && r.ID_vazby === relinkTo);
+      }
+      return match ? { ...rev, rowNumber: match.rowNumber, fingerprint: match.fingerprint } : rev;
     });
   }
   return { state: next, synced: true, idMap };

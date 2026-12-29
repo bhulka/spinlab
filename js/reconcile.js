@@ -7,7 +7,29 @@ import {
   parseDateString,
   parsePercent,
 } from './utils.js';
-import { allocateId, buildRowDeltaOps, sortStateCollections } from './state.js';
+import { allocateId, buildRowDeltaOps, hashSheetRecord, sortStateCollections, stateToSheetPayload } from './state.js';
+
+function snapshotRecordHash(typ, rec) {
+  if (!rec) return null;
+  const dummy = { profile: [], goals: [], topics: [], blocks: [], customPlans: [], prepared: [], trainings: [], ratings: [], problems: [] };
+  if (typ === 'Trénink') {
+    dummy.trainings = [rec];
+    return hashSheetRecord('treninky', stateToSheetPayload(dummy).treninky[0]);
+  }
+  if (typ === 'Hodnocení') {
+    dummy.ratings = [rec];
+    return hashSheetRecord('hodnoceni', stateToSheetPayload(dummy).hodnoceni[0]);
+  }
+  if (typ === 'Problém') {
+    dummy.problems = [rec];
+    return hashSheetRecord('problemy', stateToSheetPayload(dummy).problemy[0]);
+  }
+  if (typ === 'Plán') {
+    dummy.prepared = [rec];
+    return hashSheetRecord('priprava', stateToSheetPayload(dummy).priprava[0]);
+  }
+  return null;
+}
 
 export const INBOX_HEADERS = [
   'Akce', 'Typ', 'ID', 'ID_vazby', 'Datum', 'Část_dne',
@@ -312,6 +334,7 @@ export function reconcileInbox(currentState, rawRows) {
             kind: 'overwrite',
             title: `Oprava tréninku ${existing.id}`,
             targetSummary: trainingLabel(nextState, existing.id),
+            expectedRowHash: snapshotRecordHash('Trénink', existing),
             reasons: ['Oprava přepisuje již uložený údaj (opatrnější poloautomat vyžaduje potvrzení).'],
             diffs,
           }));
@@ -438,6 +461,7 @@ export function reconcileInbox(currentState, rawRows) {
             kind: 'overwrite',
             title: `Oprava hodnocení ${existing.id} · ${topicName(nextState, existing.topicCode)}`,
             targetSummary: `${trainingLabel(nextState, existing.trainingId)}${existing.context ? ` · ${existing.context}` : ''}`,
+            expectedRowHash: snapshotRecordHash('Hodnocení', existing),
             reasons: ['Oprava přepisuje již uloženou hodnotu (opatrnější poloautomat vyžaduje potvrzení).'],
             diffs,
           }));
@@ -597,6 +621,7 @@ export function reconcileInbox(currentState, rawRows) {
             kind: wantsClose ? 'close_problem' : 'overwrite',
             title: `Aktualizace problému ${existing.id} · ${existing.finding}`,
             targetSummary: `${topicName(nextState, existing.topicCode)} · stav: ${existing.status}`,
+            expectedRowHash: snapshotRecordHash('Problém', existing),
             reasons: reviewReasons,
             diffs,
           }));
@@ -841,7 +866,16 @@ export function applyReviewDecision(currentState, reviewItem, decision) {
 
   sortStateCollections(nextState);
   // Compute ONLY the exact minimal row-level delta ops produced by THIS single review decision!
+  // Pin expectedRowHash to the exact record version shown to the player in the preview diff so a stale preview
+  // can NEVER overwrite a newer manual edit made in Google Sheets while the dialog was open!
   const reviewOps = buildRowDeltaOps(currentState, nextState, currentState.sync?.currentHashes || null);
+  if (reviewItem.expectedRowHash) {
+    for (const op of reviewOps) {
+      if (op.op === 'update' && op.id === reviewItem.id) {
+        op.expectedRowHash = reviewItem.expectedRowHash;
+      }
+    }
+  }
 
   return {
     nextState,
@@ -852,6 +886,7 @@ export function applyReviewDecision(currentState, reviewItem, decision) {
       result: 'Převzato po kontrole',
       reason: (reviewItem.reasons || []).join(' '),
       ops: reviewOps,
+      relinkInbox: reallocatedId ? { from: reallocatedId.from, to: reallocatedId.to } : null,
     },
   };
 }

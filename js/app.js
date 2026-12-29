@@ -10,7 +10,7 @@ import {
 import { BASE_PLANS, DEFAULT_BLOCKS, PILOT_DATASET, QUICK_SPARRING, SAMPLE_DEC20_STEP1_TSV, SAMPLE_DEC20_STEP2_FIX_TSV } from './default-data.js';
 import { getMoves, renderGraphic } from './diagrams.js';
 import { applyReviewDecision, parseTsvInbox, reconcileInbox } from './reconcile.js';
-import { allocateId, createEmptyState, loadState, normalizeState, restoreBackupState, saveState, sortStateCollections } from './state.js';
+import { allocateId, applyIdMapToState, createEmptyState, loadState, normalizeState, restoreBackupState, saveState, sortStateCollections } from './state.js';
 import { buildPairingUrl, commitReviewToSheet, consumePairingHash, isSyncConfigured, mergeStatesThreeWay, pingSync, syncWithSheet, undoLastSync } from './sync.js';
 import {
   renderBlockDetailModal,
@@ -355,8 +355,15 @@ async function runSync(forcePush = false, allowRevisionMerge = false) {
 
     let nextState = res.state;
     // Preserve any local edits created in-flight while network sync was waiting!
+    // Apply server-minted idMap to BOTH live S and preSyncLocal first so already-minted drafts NEVER duplicate!
     if (localMutationSeq !== startSeq) {
-      const merged = mergeStatesThreeWay(S, nextState, { baseSnapshot: preSyncLocal, unionOnly: false });
+      const liveMapped = structuredClone(S);
+      const baseMapped = structuredClone(preSyncLocal);
+      if (res.idMap && Object.keys(res.idMap).length) {
+        applyIdMapToState(liveMapped, res.idMap);
+        applyIdMapToState(baseMapped, res.idMap);
+      }
+      const merged = mergeStatesThreeWay(liveMapped, nextState, { baseSnapshot: baseMapped, unionOnly: false });
       nextState = merged.mergedState;
       nextState.sync = {
         ...nextState.sync,

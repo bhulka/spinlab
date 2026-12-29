@@ -51,6 +51,7 @@ export function createEmptyState(withPilot = false) {
       pilotLocalOnly: false,
       coachEnabled: false,
       coachModel: '',
+      serverCapabilities: null,
       currentHashes: null,
       pendingBatchOpId: '',
       volnaId: null,
@@ -310,6 +311,14 @@ export function applyIdMapToState(state, idMap) {
     }
     return out;
   };
+  const dedupeById = (arr, key = 'id') => {
+    const seen = new Map();
+    for (const item of arr || []) {
+      const k = item?.[key];
+      if (!k || !seen.has(k)) seen.set(k || Symbol(), item);
+    }
+    return [...seen.values()];
+  };
   for (const p of state.prepared || []) {
     p.id = mapId(p.id);
     p.trainingId = mapId(p.trainingId);
@@ -328,6 +337,10 @@ export function applyIdMapToState(state, idMap) {
     pr.firstTrainingId = mapId(pr.firstTrainingId);
     if (Array.isArray(pr.history)) pr.history = pr.history.map(replaceInText);
   }
+  state.prepared = dedupeById(state.prepared);
+  state.trainings = dedupeById(state.trainings);
+  state.ratings = dedupeById(state.ratings);
+  state.problems = dedupeById(state.problems);
   if (state.active?.prepId) state.active.prepId = mapId(state.active.prepId);
   sortStateCollections(state);
   return state;

@@ -11,12 +11,14 @@
  *   - Kdo má přístup: Kdokoli (chráněno tajným klíčem v POST těle)
  */
 
-const API_VERSION = 2;
+const API_VERSION = 3;
+const API_CAPABILITIES = { rowOps: true, serverIds: true, coach: true };
 const PROP_TOKEN = 'SPINLAB_SECRET_TOKEN';
 const PROP_REV = 'SPINLAB_REVISION';
 const PROP_HASH_COUNT = 'SPINLAB_HASH_CHUNKS';
 const PROP_HASH_PREFIX = 'SPINLAB_HASH_';
 const PROP_OP_LOG = 'SPINLAB_OP_LOG';
+const PROP_DRAFT_MAP = 'SPINLAB_DRAFT_MAP';
 const PROP_GEMINI_KEY = 'SPINLAB_GEMINI_API_KEY';
 const PROP_GEMINI_MODEL = 'SPINLAB_GEMINI_MODEL';
 const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
@@ -300,6 +302,7 @@ function doPost(e) {
       return jsonOut_({
         ok: true,
         version: API_VERSION,
+        capabilities: API_CAPABILITIES,
         sheetName: ss.getName(),
         sheetId: typeof ss.getId === 'function' ? ss.getId() : ss.getName(),
         revision: getRevision_(),
@@ -555,6 +558,7 @@ function handlePull_(ss) {
   return {
     ok: true,
     version: API_VERSION,
+    capabilities: API_CAPABILITIES,
     revision: getRevision_(),
     sheetName: ss.getName(),
     sheetId: typeof ss.getId === 'function' ? ss.getId() : ss.getName(),
@@ -810,6 +814,21 @@ function handleCommitInbox_(ss, body) {
     toDelete.forEach(rowNum => wsNew.deleteRow(rowNum));
   }
 
+  // 4b. If an approved colliding Nový parent was reallocated to a fresh ID, persist that new ID_vazby
+  // directly onto held child rows still waiting in Nové_záznamy so an intervening Sync never loses the link!
+  if (wsNew && body.relinkInbox && body.relinkInbox.from && body.relinkInbox.to) {
+    const relinkFrom = String(body.relinkInbox.from).trim();
+    const relinkTo = idMap[body.relinkInbox.to] || String(body.relinkInbox.to).trim();
+    if (relinkFrom && relinkTo && relinkFrom !== relinkTo) {
+      const postDelInbox = readInbox_(ss);
+      postDelInbox.forEach(r => {
+        if (r.ID_vazby === relinkFrom && r.Stav_zpracování) {
+          wsNew.getRange(r.rowNumber, 4).setValue(relinkTo);
+        }
+      });
+    }
+  }
+
   // 5. Mark held rows' Stav_zpracování after row shifts (re-locating by fingerprint!)
   if (wsNew && holdResolved.matched.length) {
     const afterDeleteInbox = readInbox_(ss);
@@ -896,6 +915,33 @@ function recordOpLog_(batchOpId, entry) {
     keys.slice(0, keys.length - 25).forEach(k => { delete log[k]; });
   }
   PropertiesService.getScriptProperties().setProperty(PROP_OP_LOG, JSON.stringify(log));
+}
+
+function loadDraftMap_() {
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(PROP_DRAFT_MAP);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function recordDraftIds_(newMappings) {
+  const entries = Object.keys(newMappings || {});
+  if (!entries.length) return;
+  const map = loadDraftMap_();
+  const now = Date.now();
+  entries.forEach(draftId => {
+    map[draftId] = { id: newMappings[draftId], ts: now };
+  });
+  const keys = Object.keys(map);
+  if (keys.length > 60) {
+    keys.sort((a, b) => (map[a].ts || 0) - (map[b].ts || 0));
+    keys.slice(0, keys.length - 60).forEach(k => { delete map[k]; });
+  }
+  PropertiesService.getScriptProperties().setProperty(PROP_DRAFT_MAP, JSON.stringify(map));
 }
 
 function buildSheetRow_(headers, colPositions, lastCol, existingRow, rec, rowNum, opts) {
@@ -1009,7 +1055,7 @@ function applyRowOps_(ss, rawOps, opts) {
     }
   }
 
-  // Phase 3: Server-authoritative ID minting for all `create` ops (Pass 1: mint IDs; Pass 2: rewrite cross-refs)
+  // Phase 3: Server-authoritative ID minting for all `create` ops (with per-draft idempotency!)
   const volna = computeVolnaId_(ss);
   const counters = {
     P: Number(volna.max.P) || 0,
@@ -1020,6 +1066,7 @@ function applyRowOps_(ss, rawOps, opts) {
   const pad4 = n => String(n).padStart(4, '0');
   const reservedByTable = {};
   const idMap = {};
+  const draftMap = loadDraftMap_();
 
   ops.forEach(o => {
     const st = tableState[o.table];
@@ -1028,6 +1075,20 @@ function applyRowOps_(ss, rawOps, opts) {
       o.finalId = o.id;
       return;
     }
+    // Per-record draft idempotency: if this exact local draft ID was ALREADY committed to this sheet
+    // (e.g. lost network reply + new local training, or partial multi-sheet write failure), reuse its
+    // canonical ID and skip duplicating the row while still rewriting all child references in Pass 2!
+    if (isLocalDraftId_(o.id) && draftMap[o.id]) {
+      const prevId = typeof draftMap[o.id] === 'string' ? draftMap[o.id] : draftMap[o.id].id;
+      if (prevId && st.byId[prevId]) {
+        idMap[o.id] = prevId;
+        o.finalId = prevId;
+        o.skipWrite = true;
+        reservedByTable[o.table][prevId] = true;
+        return;
+      }
+    }
+
     const prefix = st.meta.prefix;
     const existsAlready = Boolean(st.byId[o.id]) || Boolean(reservedByTable[o.table][o.id]);
     if (prefix && (isLocalDraftId_(o.id) || !o.id || existsAlready)) {
@@ -1088,6 +1149,7 @@ function applyRowOps_(ss, rawOps, opts) {
     const deleteRowNums = [];
 
     list.forEach(o => {
+      if (o.skipWrite) return;
       const existing = st.byId[o.finalId];
       if (o.op === 'delete') {
         if (existing) deleteRowNums.push(existing.rowNum);
@@ -1115,6 +1177,15 @@ function applyRowOps_(ss, rawOps, opts) {
       if (meta.percentCol) {
         ws.getRange(startRow, st.colPositions[meta.percentCol - 1] + 1, matrix.length, 1).setNumberFormat('0%');
       }
+      // Persist draft->canonical mapping IMMEDIATELY after this table succeeds so even if a later sheet fails,
+      // retrying will NEVER duplicate already-written rows!
+      const tableDraftMappings = {};
+      appends.forEach(o => {
+        if (isLocalDraftId_(o.id) && o.finalId && o.finalId !== o.id) {
+          tableDraftMappings[o.id] = o.finalId;
+        }
+      });
+      recordDraftIds_(tableDraftMappings);
     }
 
     if (deleteRowNums.length) {
