@@ -1,4 +1,4 @@
-const CACHE_NAME = 'spinlab-v2-cache-11';
+const CACHE_NAME = 'spinlab-v2-cache-12';
 const CACHE_PREFIX = 'spinlab-';
 const APP_ASSETS = [
   './',

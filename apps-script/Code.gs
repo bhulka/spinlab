@@ -19,6 +19,7 @@ const PROP_HASH_COUNT = 'SPINLAB_HASH_CHUNKS';
 const PROP_HASH_PREFIX = 'SPINLAB_HASH_';
 const PROP_OP_LOG = 'SPINLAB_OP_LOG';
 const PROP_DRAFT_MAP = 'SPINLAB_DRAFT_MAP';
+const DRAFT_SHEET_NAME = '_SpinLab_Drafts';
 const PROP_GEMINI_KEY = 'SPINLAB_GEMINI_API_KEY';
 const PROP_GEMINI_MODEL = 'SPINLAB_GEMINI_MODEL';
 const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
@@ -609,6 +610,7 @@ function handlePush_(ss, body) {
   const prePushHashes = computeCanonicalHashes_(readAllCanonical_(ss));
   const prePushSheetHash = fnvHash_(JSON.stringify(prePushHashes));
   let idMap = {};
+  let hadDraftMatch = false;
 
   if (Array.isArray(body.ops)) {
     const opRes = applyRowOps_(ss, body.ops, { force: Boolean(body.force) });
@@ -616,6 +618,7 @@ function handlePush_(ss, body) {
       return opRes;
     }
     idMap = opRes.idMap || {};
+    hadDraftMatch = Boolean(opRes.hadDraftMatch);
     if (opRes.katalogChanged) {
       refreshStatistiky_(ss);
     }
@@ -652,7 +655,7 @@ function handlePush_(ss, body) {
     sheetHash: nextSheetHash,
     inbox: readInbox_(ss),
   };
-  if (body.expectedSheetHash && prePushSheetHash !== body.expectedSheetHash) {
+  if (hadDraftMatch || (body.expectedSheetHash && prePushSheetHash !== body.expectedSheetHash)) {
     out.freshData = nextData;
   }
   return out;
@@ -762,22 +765,104 @@ function handleCommitInbox_(ss, body) {
   const remainingInbox = liveInbox.filter(r => !archivedRowSet[r.rowNumber]);
   const holdResolved = resolveInboxTargets_(remainingInbox, holdReq);
 
+  // 1b. Server-side parent-dependency guard: NEVER approve a child Nový row while its colliding parent
+  // Nový row is still unresolved in Nové_záznamy!
+  const pendingParentIds = {};
+  remainingInbox.forEach(r => {
+    if (r.Akce === 'Nový' && r.ID && (r.Typ === 'Trénink' || r.Typ === 'Problém' || r.Typ === 'Plán')) {
+      pendingParentIds[r.ID] = true;
+    }
+  });
+  if (useRowOps && body.ops.length > 0) {
+    for (let i = 0; i < archResolved.matched.length; i++) {
+      const m = archResolved.matched[i];
+      if (m.item.result === 'Zamítnuto') continue;
+      const ir = m.inboxRow;
+      if (ir.Akce === 'Nový' && ir.ID_vazby && pendingParentIds[ir.ID_vazby]) {
+        return {
+          ok: false,
+          conflict: true,
+          currentRevision: curRev,
+          inbox: liveInbox,
+          error: 'Nejprve rozhodni o konfliktním záznamu ' + ir.ID_vazby + ' v Nové_záznamy.',
+        };
+      }
+    }
+  }
+
   // 2. Apply targeted row-level ops (or legacy whole-data fallback) ONLY AFTER inbox verification passed!
+  // Also support idempotent retry of a colliding parent reallocation whose relink crashed midway.
   let idMap = {};
   let katalogChanged = false;
+  const relinkReq = body.relinkInbox && body.relinkInbox.from && body.relinkInbox.to ? body.relinkInbox : null;
+  const parentInboxKey = relinkReq && archResolved.matched.length === 1
+    ? 'INBOX:' + archResolved.matched[0].inboxRow.fingerprint
+    : '';
+
   if (useRowOps) {
-    if (body.ops.length > 0) {
-      const opRes = applyRowOps_(ss, body.ops, { force: Boolean(body.force) });
+    let effectiveOps = body.ops;
+    let reusedParentId = '';
+    if (parentInboxKey && effectiveOps.length > 0) {
+      const draftMap = loadDraftMap_(ss);
+      const prevParent = draftMap[parentInboxKey];
+      if (prevParent && prevParent.id && prevParent.table && TABLE_META[prevParent.table]) {
+        const checkSt = inspectTableRows_(ss, prevParent.table);
+        if (checkSt.byId[prevParent.id]) {
+          reusedParentId = prevParent.id;
+          idMap[String(relinkReq.to).trim()] = reusedParentId;
+          effectiveOps = effectiveOps.filter(op => !(op.op === 'create' && op.id === String(relinkReq.to).trim()));
+        }
+      }
+    }
+    if (effectiveOps.length > 0) {
+      const opRes = applyRowOps_(ss, effectiveOps, { force: Boolean(body.force) });
       if (!opRes.ok) {
         opRes.inbox = liveInbox;
         return opRes;
       }
-      idMap = opRes.idMap || {};
+      idMap = Object.assign(idMap, opRes.idMap || {});
       katalogChanged = Boolean(opRes.katalogChanged);
+    }
+    if (parentInboxKey && !reusedParentId) {
+      const reqTo = String(relinkReq.to).trim();
+      const mintedParentId = idMap[reqTo] || reqTo;
+      const parentOp = body.ops.find(op => op.op === 'create' && (op.id === reqTo || op.id === mintedParentId));
+      if (parentOp && mintedParentId) {
+        const parentMap = {};
+        parentMap[parentInboxKey] = { table: parentOp.table, id: mintedParentId, hash: '' };
+        recordDraftIds_(ss, parentMap);
+      }
     }
   } else if (body.data) {
     writeCanonicalData_(ss, body.data);
     katalogChanged = true;
+  }
+
+  // 2b. Persist parent relinking / rejection markers onto held children BEFORE archiving & deleting parent
+  // so a mid-relink failure NEVER leaves an orphaned child pointing at an unrelated existing training!
+  if (wsNew && relinkReq) {
+    const relinkFrom = String(relinkReq.from).trim();
+    const relinkTo = idMap[String(relinkReq.to).trim()] || String(relinkReq.to).trim();
+    if (relinkFrom && relinkTo && relinkFrom !== relinkTo) {
+      remainingInbox.forEach(r => {
+        if (r.ID_vazby === relinkFrom && (r.Stav_zpracování || r.Akce === 'Nový')) {
+          wsNew.getRange(r.rowNumber, 4).setValue(relinkTo);
+          if (String(r.Stav_zpracování || '').indexOf('Čeká na ') === 0) {
+            wsNew.getRange(r.rowNumber, HEADERS.nove.length).setValue('Ke kontrole');
+          }
+        }
+      });
+    }
+  }
+  if (wsNew && body.rejectParentId) {
+    const rejId = String(body.rejectParentId).trim();
+    if (rejId) {
+      remainingInbox.forEach(r => {
+        if (r.Akce === 'Nový' && r.ID_vazby === rejId) {
+          wsNew.getRange(r.rowNumber, HEADERS.nove.length).setValue('Rodič zamítnut: ' + rejId);
+        }
+      });
+    }
   }
 
   // 3. Append to Archiv_zápisů BEFORE deleting from Nové_záznamy (safe against mid-step failure + idempotent)
@@ -812,21 +897,6 @@ function handleCommitInbox_(ss, body) {
       .map(m => m.inboxRow.rowNumber)
       .sort((a, b) => b - a);
     toDelete.forEach(rowNum => wsNew.deleteRow(rowNum));
-  }
-
-  // 4b. If an approved colliding Nový parent was reallocated to a fresh ID, persist that new ID_vazby
-  // directly onto held child rows still waiting in Nové_záznamy so an intervening Sync never loses the link!
-  if (wsNew && body.relinkInbox && body.relinkInbox.from && body.relinkInbox.to) {
-    const relinkFrom = String(body.relinkInbox.from).trim();
-    const relinkTo = idMap[body.relinkInbox.to] || String(body.relinkInbox.to).trim();
-    if (relinkFrom && relinkTo && relinkFrom !== relinkTo) {
-      const postDelInbox = readInbox_(ss);
-      postDelInbox.forEach(r => {
-        if (r.ID_vazby === relinkFrom && r.Stav_zpracování) {
-          wsNew.getRange(r.rowNumber, 4).setValue(relinkTo);
-        }
-      });
-    }
   }
 
   // 5. Mark held rows' Stav_zpracování after row shifts (re-locating by fingerprint!)
@@ -917,31 +987,79 @@ function recordOpLog_(batchOpId, entry) {
   PropertiesService.getScriptProperties().setProperty(PROP_OP_LOG, JSON.stringify(log));
 }
 
-function loadDraftMap_() {
-  try {
-    const raw = PropertiesService.getScriptProperties().getProperty(PROP_DRAFT_MAP);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch (e) {
-    return {};
+function getDraftSheet_(ss, createIfMissing) {
+  let ws = ss.getSheetByName(DRAFT_SHEET_NAME);
+  if (!ws && createIfMissing) {
+    ws = ss.insertSheet(DRAFT_SHEET_NAME);
+    ws.getRange(1, 1, 1, 4).setValues([['Draft_ID', 'Tabulka', 'Kanonicke_ID', 'Hash']]);
+    if (typeof ws.hideSheet === 'function') ws.hideSheet();
   }
+  return ws;
 }
 
-function recordDraftIds_(newMappings) {
-  const entries = Object.keys(newMappings || {});
-  if (!entries.length) return;
-  const map = loadDraftMap_();
-  const now = Date.now();
-  entries.forEach(draftId => {
-    map[draftId] = { id: newMappings[draftId], ts: now };
-  });
-  const keys = Object.keys(map);
-  if (keys.length > 60) {
-    keys.sort((a, b) => (map[a].ts || 0) - (map[b].ts || 0));
-    keys.slice(0, keys.length - 60).forEach(k => { delete map[k]; });
+function loadDraftMap_(ss) {
+  const map = {};
+  // Legacy fallback: read any mappings written before _SpinLab_Drafts existed
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(PROP_DRAFT_MAP);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        Object.keys(parsed).forEach(k => {
+          const v = parsed[k];
+          if (typeof v === 'string') map[k] = { id: v, table: '', hash: '' };
+          else if (v && v.id) map[k] = { id: String(v.id), table: String(v.table || ''), hash: String(v.hash || '') };
+        });
+      }
+    }
+  } catch (e) {}
+
+  // Primary permanent registry: hidden sheet _SpinLab_Drafts (no 60-entry eviction, survives sheet copies)
+  const ws = ss ? getDraftSheet_(ss, false) : null;
+  if (ws && ws.getLastRow() >= 2) {
+    const vals = ws.getRange(2, 1, ws.getLastRow() - 1, 4).getValues();
+    for (let i = 0; i < vals.length; i++) {
+      const draftId = String(vals[i][0] || '').trim();
+      const tbl = String(vals[i][1] || '').trim();
+      const canonId = String(vals[i][2] || '').trim();
+      const hash = String(vals[i][3] || '').trim();
+      if (draftId && canonId) {
+        map[draftId] = { id: canonId, table: tbl, hash: hash };
+      }
+    }
   }
-  PropertiesService.getScriptProperties().setProperty(PROP_DRAFT_MAP, JSON.stringify(map));
+  return map;
+}
+
+function recordDraftIds_(ss, newMappings) {
+  const entries = Object.keys(newMappings || {});
+  if (!entries.length || !ss) return;
+  const ws = getDraftSheet_(ss, true);
+  const existingRowByKey = {};
+  const lastRow = ws.getLastRow();
+  if (lastRow >= 2) {
+    const existing = ws.getRange(2, 1, lastRow - 1, 1).getValues();
+    for (let i = 0; i < existing.length; i++) {
+      const k = String(existing[i][0] || '').trim();
+      if (k) existingRowByKey[k] = i + 2;
+    }
+  }
+  const toAppend = [];
+  entries.forEach(draftId => {
+    const raw = newMappings[draftId];
+    const m = typeof raw === 'string' ? { table: '', id: raw, hash: '' } : raw;
+    if (!m || !m.id) return;
+    const rowVals = [draftId, m.table || '', m.id, m.hash || ''];
+    if (existingRowByKey[draftId]) {
+      ws.getRange(existingRowByKey[draftId], 1, 1, 4).setValues([rowVals]);
+    } else {
+      toAppend.push(rowVals);
+    }
+  });
+  if (toAppend.length) {
+    const startRow = Math.max(2, ws.getLastRow() + 1);
+    ws.getRange(startRow, 1, toAppend.length, 4).setValues(toAppend);
+  }
 }
 
 function buildSheetRow_(headers, colPositions, lastCol, existingRow, rec, rowNum, opts) {
@@ -1066,7 +1184,8 @@ function applyRowOps_(ss, rawOps, opts) {
   const pad4 = n => String(n).padStart(4, '0');
   const reservedByTable = {};
   const idMap = {};
-  const draftMap = loadDraftMap_();
+  const draftMap = loadDraftMap_(ss);
+  let hadDraftMatch = false;
 
   ops.forEach(o => {
     const st = tableState[o.table];
@@ -1076,14 +1195,18 @@ function applyRowOps_(ss, rawOps, opts) {
       return;
     }
     // Per-record draft idempotency: if this exact local draft ID was ALREADY committed to this sheet
-    // (e.g. lost network reply + new local training, or partial multi-sheet write failure), reuse its
-    // canonical ID and skip duplicating the row while still rewriting all child references in Pass 2!
+    // (e.g. lost network reply + new edit, or partial multi-sheet write failure), reuse its canonical ID
+    // and check in Phase 3b whether content is identical (skipWrite) or edited (safe in-place update)!
     if (isLocalDraftId_(o.id) && draftMap[o.id]) {
-      const prevId = typeof draftMap[o.id] === 'string' ? draftMap[o.id] : draftMap[o.id].id;
-      if (prevId && st.byId[prevId]) {
+      const entry = draftMap[o.id];
+      const prevId = entry.id;
+      const tableMatches = !entry.table || entry.table === o.table;
+      if (tableMatches && prevId && st.byId[prevId]) {
         idMap[o.id] = prevId;
         o.finalId = prevId;
-        o.skipWrite = true;
+        if (o.row) o.row[st.meta.idHeader] = prevId;
+        o.existingDraftEntry = entry;
+        hadDraftMatch = true;
         reservedByTable[o.table][prevId] = true;
         return;
       }
@@ -1133,6 +1256,37 @@ function applyRowOps_(ss, rawOps, opts) {
     });
   }
 
+  // Phase 3b: Distinguish pure retry vs post-lost-reply local edit on matched drafts!
+  for (let i = 0; i < ops.length; i++) {
+    const o = ops[i];
+    if (!o.existingDraftEntry) continue;
+    const st = tableState[o.table];
+    const existing = st.byId[o.finalId];
+    if (!existing || !o.row) {
+      o.skipWrite = true;
+      continue;
+    }
+    const incomingHash = hashRecord_(o.table, o.row);
+    if (incomingHash === existing.hash) {
+      o.skipWrite = true;
+    } else {
+      const origHash = o.existingDraftEntry.hash || '';
+      if (!opts.force && origHash && existing.hash !== origHash) {
+        return {
+          ok: false,
+          conflict: true,
+          currentRevision: getRevision_(),
+          conflictTable: o.table,
+          conflictId: o.finalId,
+          error: 'Řádek ' + o.finalId + ' byl mezitím upraven v telefonu i přímo v Google Tabulce. Načti data znovu.',
+        };
+      }
+      o.op = 'update';
+      o.skipWrite = false;
+      o.updateDraftHash = incomingHash;
+    }
+  }
+
   // Phase 4: Execute targeted row-level writes (NEVER calls clearContent on confirmed rows!)
   const opsByTable = {};
   ops.forEach(o => {
@@ -1159,6 +1313,11 @@ function applyRowOps_(ss, rawOps, opts) {
       if (existing) {
         const rowValues = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, existing.rawRow, o.row, existing.rowNum, meta);
         ws.getRange(existing.rowNum, 1, 1, st.lastCol).setValues([rowValues]);
+        if (o.updateDraftHash && isLocalDraftId_(o.id)) {
+          const upd = {};
+          upd[o.id] = { table: tableKey, id: o.finalId, hash: o.updateDraftHash };
+          recordDraftIds_(ss, upd);
+        }
         if (meta.percentCol) {
           ws.getRange(existing.rowNum, st.colPositions[meta.percentCol - 1] + 1, 1, 1).setNumberFormat('0%');
         }
@@ -1174,18 +1333,22 @@ function applyRowOps_(ss, rawOps, opts) {
         buildSheetRow_(meta.headers, st.colPositions, st.lastCol, null, o.row, startRow + idx, meta)
       );
       ws.getRange(startRow, 1, matrix.length, st.lastCol).setValues(matrix);
-      if (meta.percentCol) {
-        ws.getRange(startRow, st.colPositions[meta.percentCol - 1] + 1, matrix.length, 1).setNumberFormat('0%');
-      }
-      // Persist draft->canonical mapping IMMEDIATELY after this table succeeds so even if a later sheet fails,
-      // retrying will NEVER duplicate already-written rows!
+      // Persist draft->canonical mapping + writtenHash IMMEDIATELY after setValues succeeds
+      // and BEFORE optional formatting (setNumberFormat) so a formatting error can NEVER duplicate rows!
       const tableDraftMappings = {};
       appends.forEach(o => {
         if (isLocalDraftId_(o.id) && o.finalId && o.finalId !== o.id) {
-          tableDraftMappings[o.id] = o.finalId;
+          tableDraftMappings[o.id] = {
+            table: tableKey,
+            id: o.finalId,
+            hash: o.row ? hashRecord_(tableKey, o.row) : '',
+          };
         }
       });
-      recordDraftIds_(tableDraftMappings);
+      recordDraftIds_(ss, tableDraftMappings);
+      if (meta.percentCol) {
+        ws.getRange(startRow, st.colPositions[meta.percentCol - 1] + 1, matrix.length, 1).setNumberFormat('0%');
+      }
     }
 
     if (deleteRowNums.length) {
@@ -1194,7 +1357,7 @@ function applyRowOps_(ss, rawOps, opts) {
     }
   });
 
-  return { ok: true, idMap: idMap, katalogChanged: Boolean(opsByTable.katalog) };
+  return { ok: true, idMap: idMap, katalogChanged: Boolean(opsByTable.katalog), hadDraftMatch: hadDraftMatch };
 }
 
 function writeCanonicalData_(ss, data) {

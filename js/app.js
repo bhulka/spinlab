@@ -9,7 +9,7 @@ import {
 } from './coach.js';
 import { BASE_PLANS, DEFAULT_BLOCKS, PILOT_DATASET, QUICK_SPARRING, SAMPLE_DEC20_STEP1_TSV, SAMPLE_DEC20_STEP2_FIX_TSV } from './default-data.js';
 import { getMoves, renderGraphic } from './diagrams.js';
-import { applyReviewDecision, parseTsvInbox, reconcileInbox } from './reconcile.js';
+import { applyReviewDecision, parseTsvInbox, reconcileInbox, snapshotRecordHash } from './reconcile.js';
 import { allocateId, applyIdMapToState, createEmptyState, loadState, normalizeState, restoreBackupState, saveState, sortStateCollections } from './state.js';
 import { buildPairingUrl, commitReviewToSheet, consumePairingHash, isSyncConfigured, mergeStatesThreeWay, pingSync, syncWithSheet, undoLastSync } from './sync.js';
 import {
@@ -422,6 +422,52 @@ async function resolveReview(index, decision) {
     else closeModal();
     return;
   }
+
+  // Block approving dependent child rows while their colliding Nový parent is still undecided
+  if (decision === 'approve' && rev.blockedByParent) {
+    const parentStillPending = (S.sync.pendingReviews || []).some(
+      o => o.reviewId !== rev.reviewId && o.akce === 'Nový' && o.id === rev.blockedByParent && ['Trénink', 'Problém', 'Plán'].includes(o.typ)
+    );
+    if (parentStillPending) {
+      toast(`Nejprve rozhodni o konfliktním záznamu ${rev.blockedByParent}.`);
+      return;
+    }
+  }
+  if (decision === 'approve' && rev.blockedByInvalidRow) {
+    toast(`Nejprve oprav neplatnou buňku v Google Tabulce u záznamu ${rev.id}.`);
+    return;
+  }
+
+  // Before applying a local (coach / TSV / offline) Oprava approval, verify live target value still matches preview!
+  if (decision === 'approve' && (rev.fromTsv || rev.fromCoach || !isSyncConfigured(S)) && rev.akce === 'Oprava' && rev.expectedRowHash) {
+    const liveRec =
+      rev.typ === 'Trénink' ? S.trainings.find(x => x.id === rev.id) :
+      rev.typ === 'Hodnocení' ? S.ratings.find(x => x.id === rev.id) :
+      rev.typ === 'Problém' ? S.problems.find(x => x.id === rev.id) :
+      rev.typ === 'Plán' ? S.prepared.find(x => x.id === rev.id) : null;
+    const liveHash = snapshotRecordHash(rev.typ, liveRec);
+    if (liveHash !== rev.expectedRowHash) {
+      const re = rev.row
+        ? reconcileInbox(S, [{ ...rev.row, rowNumber: rev.rowNumber || 0, fingerprint: rev.fingerprint || '', fromTsv: !!rev.fromTsv, fromCoach: !!rev.fromCoach }], {
+            forceReviewReason: 'Cílový záznam se mezitím změnil — zkontroluj aktualizovaný náhled před potvrzením.',
+          })
+        : { needsReview: [] };
+      if (re.needsReview.length === 1) {
+        S.sync.pendingReviews[index] = {
+          ...re.needsReview[0],
+          reviewId: rev.reviewId,
+          fromTsv: !!rev.fromTsv,
+          fromCoach: !!rev.fromCoach,
+        };
+      }
+      persist(false);
+      render();
+      if (modal.open) openDialog(renderReviewsModal(S));
+      toast('Cílový záznam se mezitím změnil — zkontroluj aktualizovaný náhled.');
+      return;
+    }
+  }
+
   const { nextState, archiveEntry } = applyReviewDecision(S, rev, decision);
   nextState.sync.pendingReviews = (nextState.sync.pendingReviews || []).filter((_, i) => i !== index);
 

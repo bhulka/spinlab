@@ -9,7 +9,7 @@ import {
 } from './utils.js';
 import { allocateId, buildRowDeltaOps, hashSheetRecord, sortStateCollections, stateToSheetPayload } from './state.js';
 
-function snapshotRecordHash(typ, rec) {
+export function snapshotRecordHash(typ, rec) {
   if (!rec) return null;
   const dummy = { profile: [], goals: [], topics: [], blocks: [], customPlans: [], prepared: [], trainings: [], ratings: [], problems: [] };
   if (typ === 'Trénink') {
@@ -30,6 +30,13 @@ function snapshotRecordHash(typ, rec) {
   }
   return null;
 }
+
+const TYPE_TO_SHEET_KEY = {
+  Plán: 'priprava',
+  Trénink: 'treninky',
+  Hodnocení: 'hodnoceni',
+  Problém: 'problemy',
+};
 
 export const INBOX_HEADERS = [
   'Akce', 'Typ', 'ID', 'ID_vazby', 'Datum', 'Část_dne',
@@ -150,7 +157,8 @@ function isUnknownCause(v) {
  *
  * Pure function: returns { nextState, autoAccepted, needsReview, archiveRows, holdRows }.
  */
-export function reconcileInbox(currentState, rawRows) {
+export function reconcileInbox(currentState, rawRows, opts = {}) {
+  const { invalidRowKeys = null, forceReviewReason = '' } = opts || {};
   const nextState = structuredClone(currentState);
   const autoAccepted = [];
   const needsReview = [];
@@ -237,6 +245,23 @@ export function reconcileInbox(currentState, rawRows) {
       continue;
     }
 
+    // Never archive or apply an Oprava targeting a row that currently has an invalid cell in Google Sheets!
+    const targetSheetKey = TYPE_TO_SHEET_KEY[row.Typ] && row.ID ? `${TYPE_TO_SHEET_KEY[row.Typ]}:${row.ID}` : '';
+    if (row.Akce === 'Oprava' && targetSheetKey && invalidRowKeys && invalidRowKeys.has(targetSheetKey)) {
+      needsReview.push(makeReviewItem(raw, row, {
+        kind: 'error',
+        blockedByInvalidRow: true,
+        title: `Oprava · ${row.Typ} ${row.ID}`,
+        reasons: [`Cílový záznam ${row.ID} má v Google Tabulce neplatnou buňku — nejprve ji oprav v Tabulce, poté se tento návrh převezme.`],
+        diffs: [],
+      }));
+      holdRows.push({ rowNumber: raw.rowNumber, fingerprint: raw.fingerprint, statusText: 'Ke kontrole' });
+      continue;
+    }
+
+    const rawStatus = String(raw.Stav_zpracování || '').trim();
+    const parentRejected = Boolean(rawStatus.startsWith('Rodič zamítnut'));
+
     // Route by Typ + Akce
     if (row.Typ === 'Trénink') {
       const existing = nextState.trainings.find(t => t.id === row.ID);
@@ -280,6 +305,10 @@ export function reconcileInbox(currentState, rawRows) {
           source: 'Gemini',
           updatedAt: stamp,
         };
+
+        if (forceReviewReason && !issues.length && !warnings.length) {
+          warnings.push(forceReviewReason);
+        }
 
         if (issues.length || warnings.length) {
           heldParentIds.add(row.ID);
@@ -329,13 +358,15 @@ export function reconcileInbox(currentState, rawRows) {
         const overwrites = diffs.some(d => d.overwrites);
         if (!diffs.length) {
           archiveRows.push({ rowNumber: raw.rowNumber, fingerprint: raw.fingerprint, result: 'Převzato automaticky', reason: 'Bez změny (shodné hodnoty)' });
-        } else if (overwrites) {
+        } else if (overwrites || forceReviewReason) {
           needsReview.push(makeReviewItem(raw, row, {
             kind: 'overwrite',
             title: `Oprava tréninku ${existing.id}`,
             targetSummary: trainingLabel(nextState, existing.id),
             expectedRowHash: snapshotRecordHash('Trénink', existing),
-            reasons: ['Oprava přepisuje již uložený údaj (opatrnější poloautomat vyžaduje potvrzení).'],
+            reasons: overwrites
+              ? ['Oprava přepisuje již uložený údaj (opatrnější poloautomat vyžaduje potvrzení).']
+              : [forceReviewReason],
             diffs,
           }));
           holdRows.push({ rowNumber: raw.rowNumber, fingerprint: raw.fingerprint, statusText: 'Ke kontrole' });
@@ -361,11 +392,17 @@ export function reconcileInbox(currentState, rawRows) {
           issues.push('Hodnocení musí mít vyplněné ID_vazby (ID tréninku TRxxxx).');
         }
         const parentHeld = Boolean(row.ID_vazby && heldParentIds.has(row.ID_vazby));
+        const orphanedParentWait = Boolean(row.ID_vazby && !parentHeld && rawStatus === `Čeká na ${row.ID_vazby}`);
         if (parentHeld) {
           issues.push(`Navázaný trénink ${row.ID_vazby} z téže dávky je v konfliktu a čeká na kontrolu — hodnocení nelze přiřadit k jinému tréninku.`);
+        } else if (parentRejected) {
+          issues.push(`Původní navázaný trénink ${row.ID_vazby} byl zamítnut — hodnocení nebylo automaticky přiřazeno k jinému tréninku.`);
+        } else if (orphanedParentWait) {
+          issues.push(`Hodnocení původně čekalo na konfliktní trénink ${row.ID_vazby}, který už není v Nové_záznamy — ověř ručně, ke kterému tréninku patří.`);
         }
-        const parentTr = !parentHeld ? nextState.trainings.find(t => t.id === row.ID_vazby) : null;
-        if (row.ID_vazby && !parentHeld && !parentTr) {
+        const parentBlocked = parentHeld || parentRejected || orphanedParentWait;
+        const parentTr = !parentBlocked ? nextState.trainings.find(t => t.id === row.ID_vazby) : null;
+        if (row.ID_vazby && !parentBlocked && !parentTr) {
           issues.push(`Navázaný trénink ${row.ID_vazby} neexistuje (nebo čeká na kontrolu).`);
         }
         if (parentTr && parsedDate && parentTr.date && parsedDate !== parentTr.date) {
@@ -401,16 +438,27 @@ export function reconcileInbox(currentState, rawRows) {
           updatedAt: stamp,
         };
 
+        if (forceReviewReason && !issues.length) {
+          issues.push(forceReviewReason);
+        }
+
         if (issues.length) {
+          const holdStatus = parentHeld
+            ? `Čeká na ${row.ID_vazby}`
+            : (parentRejected || orphanedParentWait)
+              ? rawStatus
+              : 'Ke kontrole';
           needsReview.push(makeReviewItem(raw, row, {
             kind: dupRating || existing ? 'duplicate' : 'error',
             title: `Nové hodnocení ${row.ID} · ${topicName(nextState, row.Kód_tématu)}`,
             targetSummary: parentTr ? trainingLabel(nextState, parentTr.id) : row.ID_vazby,
+            blockedByParent: parentHeld ? row.ID_vazby : null,
+            parentRejected: parentRejected ? row.ID_vazby : null,
             reasons: issues,
             proposed: record,
             diffs: [],
           }));
-          holdRows.push({ rowNumber: raw.rowNumber, fingerprint: raw.fingerprint, statusText: 'Ke kontrole' });
+          holdRows.push({ rowNumber: raw.rowNumber, fingerprint: raw.fingerprint, statusText: holdStatus });
         } else {
           nextState.ratings.push(record);
           if (parentTr && record.context === 'Zápas' && !parentTr.matches) {
@@ -456,13 +504,15 @@ export function reconcileInbox(currentState, rawRows) {
         const overwrites = diffs.some(d => d.overwrites);
         if (!diffs.length) {
           archiveRows.push({ rowNumber: raw.rowNumber, fingerprint: raw.fingerprint, result: 'Převzato automaticky', reason: 'Bez změny (shodné hodnoty)' });
-        } else if (overwrites) {
+        } else if (overwrites || forceReviewReason) {
           needsReview.push(makeReviewItem(raw, row, {
             kind: 'overwrite',
             title: `Oprava hodnocení ${existing.id} · ${topicName(nextState, existing.topicCode)}`,
             targetSummary: `${trainingLabel(nextState, existing.trainingId)}${existing.context ? ` · ${existing.context}` : ''}`,
             expectedRowHash: snapshotRecordHash('Hodnocení', existing),
-            reasons: ['Oprava přepisuje již uloženou hodnotu (opatrnější poloautomat vyžaduje potvrzení).'],
+            reasons: overwrites
+              ? ['Oprava přepisuje již uloženou hodnotu (opatrnější poloautomat vyžaduje potvrzení).']
+              : [forceReviewReason],
             diffs,
           }));
           holdRows.push({ rowNumber: raw.rowNumber, fingerprint: raw.fingerprint, statusText: 'Ke kontrole' });
@@ -490,11 +540,17 @@ export function reconcileInbox(currentState, rawRows) {
       if (row.Akce === 'Nový') {
         if (existing) issues.push(`Problém ${row.ID} už existuje.`);
         const parentHeld = Boolean(row.ID_vazby && heldParentIds.has(row.ID_vazby));
+        const orphanedParentWait = Boolean(row.ID_vazby && !parentHeld && rawStatus === `Čeká na ${row.ID_vazby}`);
         if (parentHeld) {
           issues.push(`Navázaný trénink ${row.ID_vazby} z téže dávky čeká na kontrolu.`);
+        } else if (parentRejected) {
+          issues.push(`Původní navázaný trénink ${row.ID_vazby} byl zamítnut — problém nebyl automaticky přiřazen k jinému tréninku.`);
+        } else if (orphanedParentWait) {
+          issues.push(`Problém původně čekal na konfliktní trénink ${row.ID_vazby}, který už není v Nové_záznamy.`);
         }
-        const parentTr = (!parentHeld && row.ID_vazby) ? nextState.trainings.find(t => t.id === row.ID_vazby) : null;
-        if (row.ID_vazby && !parentHeld && !parentTr) {
+        const parentBlocked = parentHeld || parentRejected || orphanedParentWait;
+        const parentTr = (!parentBlocked && row.ID_vazby) ? nextState.trainings.find(t => t.id === row.ID_vazby) : null;
+        if (row.ID_vazby && !parentBlocked && !parentTr) {
           issues.push(`Navázaný trénink ${row.ID_vazby} neexistuje (nebo čeká na kontrolu).`);
         }
         if (!row.Poznámka) issues.push('Novému problému chybí popis zjištění (sloupec Poznámka).');
@@ -533,17 +589,28 @@ export function reconcileInbox(currentState, rawRows) {
           source: 'Gemini',
         };
 
+        if (forceReviewReason && !issues.length) {
+          issues.push(forceReviewReason);
+        }
+
         if (issues.length) {
+          const holdStatus = parentHeld
+            ? `Čeká na ${row.ID_vazby}`
+            : (parentRejected || orphanedParentWait)
+              ? rawStatus
+              : 'Ke kontrole';
           heldParentIds.add(row.ID);
           needsReview.push(makeReviewItem(raw, row, {
             kind: wantsClose ? 'close_problem' : 'warning',
             title: `Nový problém ${row.ID} · ${topicName(nextState, row.Kód_tématu)}`,
             targetSummary: parentTr ? trainingLabel(nextState, parentTr.id) : '',
+            blockedByParent: parentHeld ? row.ID_vazby : null,
+            parentRejected: parentRejected ? row.ID_vazby : null,
             reasons: issues,
             proposed: record,
             diffs: [],
           }));
-          holdRows.push({ rowNumber: raw.rowNumber, fingerprint: raw.fingerprint, statusText: 'Ke kontrole' });
+          holdRows.push({ rowNumber: raw.rowNumber, fingerprint: raw.fingerprint, statusText: holdStatus });
         } else {
           nextState.problems.push(record);
           autoAccepted.push({
@@ -613,6 +680,9 @@ export function reconcileInbox(currentState, rawRows) {
         if (diffs.some(d => d.field === 'status' && d.overwrites) && !wantsClose) {
           reviewReasons.push(`Změna stavu problému (${existing.status} → ${row.Stav_problému}) vyžaduje potvrzení.`);
         }
+        if (forceReviewReason && diffs.length && !reviewReasons.length) {
+          reviewReasons.push(forceReviewReason);
+        }
 
         if (!diffs.length) {
           archiveRows.push({ rowNumber: raw.rowNumber, fingerprint: raw.fingerprint, result: 'Převzato automaticky', reason: 'Bez změny' });
@@ -648,8 +718,14 @@ export function reconcileInbox(currentState, rawRows) {
         if (!parsedBlocks.length && !row.Poznámka) {
           issues.push('Návrh tréninku musí uvést alespoň ID bloku nebo zadání v poznámce.');
         }
-        if (row.ID_vazby && heldParentIds.has(row.ID_vazby)) {
+        const planParentHeld = Boolean(row.ID_vazby && heldParentIds.has(row.ID_vazby));
+        const planOrphanedWait = Boolean(row.ID_vazby && !planParentHeld && rawStatus === `Čeká na ${row.ID_vazby}`);
+        if (planParentHeld) {
           issues.push(`Navázaný problém ${row.ID_vazby} z téže dávky čeká na kontrolu.`);
+        } else if (parentRejected) {
+          issues.push(`Původní navázaný záznam ${row.ID_vazby} byl zamítnut — návrh nebyl automaticky přiřazen.`);
+        } else if (planOrphanedWait) {
+          issues.push(`Návrh původně čekal na konfliktní záznam ${row.ID_vazby}, který už není v Nové_záznamy.`);
         } else if (row.ID_vazby && !nextState.problems.some(p => p.id === row.ID_vazby)) {
           warnings.push(`Navázaný problém ${row.ID_vazby} nebyl nalezen.`);
         }
@@ -678,15 +754,26 @@ export function reconcileInbox(currentState, rawRows) {
           updatedAt: stamp,
         };
 
+        if (forceReviewReason && !issues.length && !warnings.length) {
+          warnings.push(forceReviewReason);
+        }
+
         if (issues.length || warnings.length) {
+          const holdStatus = planParentHeld
+            ? `Čeká na ${row.ID_vazby}`
+            : (parentRejected || planOrphanedWait)
+              ? rawStatus
+              : 'Ke kontrole';
           needsReview.push(makeReviewItem(raw, row, {
             kind: existing ? 'duplicate' : 'warning',
             title: `Návrh tréninku ${row.ID} · ${parsedDate || '?'}`,
+            blockedByParent: planParentHeld ? row.ID_vazby : null,
+            parentRejected: parentRejected ? row.ID_vazby : null,
             reasons: [...issues, ...warnings],
             proposed: record,
             diffs: [],
           }));
-          holdRows.push({ rowNumber: raw.rowNumber, fingerprint: raw.fingerprint, statusText: 'Ke kontrole' });
+          holdRows.push({ rowNumber: raw.rowNumber, fingerprint: raw.fingerprint, statusText: holdStatus });
         } else {
           nextState.prepared.push(record);
           autoAccepted.push({
@@ -719,12 +806,15 @@ export function reconcileInbox(currentState, rawRows) {
         const overwrites = diffs.some(d => d.overwrites);
         if (!diffs.length) {
           archiveRows.push({ rowNumber: raw.rowNumber, fingerprint: raw.fingerprint, result: 'Převzato automaticky', reason: 'Bez změny' });
-        } else if (overwrites) {
+        } else if (overwrites || forceReviewReason) {
           needsReview.push(makeReviewItem(raw, row, {
             kind: 'overwrite',
             title: `Oprava návrhu ${existing.id} · ${existing.name}`,
             targetSummary: `${fmt(existing.date)}${existing.partOfDay ? ` · ${existing.partOfDay}` : ''}`,
-            reasons: ['Oprava přepisuje uložený návrh tréninku (vyžaduje potvrzení).'],
+            expectedRowHash: snapshotRecordHash('Plán', existing),
+            reasons: overwrites
+              ? ['Oprava přepisuje uložený návrh tréninku (vyžaduje potvrzení).']
+              : [forceReviewReason],
             diffs,
           }));
           holdRows.push({ rowNumber: raw.rowNumber, fingerprint: raw.fingerprint, statusText: 'Ke kontrole' });
@@ -752,6 +842,7 @@ function makeReviewItem(raw, row, extra) {
     rowNumber: raw.rowNumber,
     fingerprint: raw.fingerprint,
     fromTsv: !!raw.fromTsv,
+    fromCoach: !!raw.fromCoach,
     akce: row.Akce,
     typ: row.Typ,
     id: row.ID,
@@ -808,6 +899,17 @@ export function applyReviewDecision(currentState, reviewItem, decision) {
   const stamp = nowStamp();
 
   if (decision === 'reject') {
+    const isNewParent = reviewItem.akce === 'Nový' && reviewItem.id && ['Trénink', 'Problém', 'Plán'].includes(reviewItem.typ);
+    if (isNewParent) {
+      for (const sib of nextState.sync?.pendingReviews || []) {
+        if (sib.reviewId === reviewItem.reviewId) continue;
+        if (sib.akce === 'Nový' && sib.row?.ID_vazby === reviewItem.id) {
+          sib.blockedByParent = null;
+          sib.parentRejected = reviewItem.id;
+          sib.reasons = [`Původní navázaný záznam ${reviewItem.id} byl zamítnut — záznam nebyl automaticky přiřazen k jinému tréninku.`];
+        }
+      }
+    }
     return {
       nextState,
       archiveEntry: {
@@ -816,6 +918,7 @@ export function applyReviewDecision(currentState, reviewItem, decision) {
         result: 'Zamítnuto',
         reason: (reviewItem.reasons || []).join(' '),
         ops: [],
+        rejectParentId: isNewParent ? reviewItem.id : null,
       },
     };
   }
@@ -854,6 +957,7 @@ export function applyReviewDecision(currentState, reviewItem, decision) {
         // Re-link any pending sibling reviews from the same colliding batch to the new ID!
         for (const sib of nextState.sync?.pendingReviews || []) {
           if (sib.reviewId === reviewItem.reviewId) continue;
+          if (sib.blockedByParent === reallocatedId.from) sib.blockedByParent = null;
           if (sib.row?.ID_vazby === reallocatedId.from) sib.row.ID_vazby = freshId;
           if (sib.proposed?.trainingId === reallocatedId.from) sib.proposed.trainingId = freshId;
           if (sib.proposed?.firstTrainingId === reallocatedId.from) sib.proposed.firstTrainingId = freshId;

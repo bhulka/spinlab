@@ -355,6 +355,14 @@ function makeDeterministicBatchOpId(baseRevision, ops) {
   return `b_${baseRevision}_${fnvHash(JSON.stringify(sig))}`;
 }
 
+function replaceFingerprintLink(fp, fromId, toId) {
+  if (!fp || !fromId || !toId) return '';
+  const cols = String(fp).split('\u001f');
+  if (cols.length < 4 || cols[3] !== fromId) return '';
+  cols[3] = toId;
+  return cols.join('\u001f');
+}
+
 /**
  * Full safe bidirectional sync cycle (Row-Level Delta Ops + Server-Authoritative IDs):
  * 1. Guards local-only pilot sandbox & sheet identity swaps.
@@ -586,7 +594,7 @@ export async function syncWithSheet(state, { forcePush = false, allowRevisionMer
   let pendingReviews = [...validationReviews];
 
   if (inbox.length) {
-    const rec = reconcileInbox(working, inbox);
+    const rec = reconcileInbox(working, inbox, { invalidRowKeys });
 
     if (rec.archiveRows.length || rec.holdRows.length) {
       const inboxOps = rec.archiveRows.length
@@ -641,8 +649,49 @@ export async function syncWithSheet(state, { forcePush = false, allowRevisionMer
     }
   }
 
-  // Preserve any undecided local reviews (from in-app coach or manual TSV paste) across remote syncs!
-  const localPendingReviews = (state.sync.pendingReviews || []).filter(r => r.fromTsv || r.fromCoach);
+  // Preserve any undecided local reviews (from in-app coach or manual TSV paste) across remote syncs,
+  // re-evaluating their diffs & expectedRowHash against freshly pulled canonical state so stale previews
+  // (e.g. 3 -> 2 after remote manual edit to 5) immediately update to 5 -> 2!
+  const localPendingReviews = (state.sync.pendingReviews || [])
+    .filter(r => r.fromTsv || r.fromCoach)
+    .map(rev => {
+      if (!rev.row) return rev;
+      const syntheticRaw = {
+        ...rev.row,
+        rowNumber: rev.rowNumber || 0,
+        fingerprint: rev.fingerprint || '',
+        fromTsv: !!rev.fromTsv,
+        fromCoach: !!rev.fromCoach,
+      };
+      const re = reconcileInbox(working, [syntheticRaw], { invalidRowKeys });
+      if (re.needsReview.length === 1) {
+        return {
+          ...re.needsReview[0],
+          reviewId: rev.reviewId,
+          rowNumber: rev.rowNumber,
+          fingerprint: rev.fingerprint,
+          fromTsv: !!rev.fromTsv,
+          fromCoach: !!rev.fromCoach,
+        };
+      }
+      if (re.needsReview.length === 0 && rev.akce === 'Oprava') {
+        const forced = reconcileInbox(working, [syntheticRaw], {
+          invalidRowKeys,
+          forceReviewReason: 'Návrh čeká na tvé potvrzení.',
+        });
+        if (forced.needsReview.length === 1) {
+          return {
+            ...forced.needsReview[0],
+            reviewId: rev.reviewId,
+            rowNumber: rev.rowNumber,
+            fingerprint: rev.fingerprint,
+            fromTsv: !!rev.fromTsv,
+            fromCoach: !!rev.fromCoach,
+          };
+        }
+      }
+      return rev;
+    });
   const allPendingReviews = [...localPendingReviews, ...pendingReviews];
 
   working.sync.pendingReviews = allPendingReviews;
@@ -692,6 +741,23 @@ export async function commitReviewToSheet(state, archiveEntry) {
   const hasRowOps = Array.isArray(archiveEntry.ops);
   const ops = isRejection ? [] : (hasRowOps ? archiveEntry.ops : null);
 
+  // Verify server supports row-level ops BEFORE committing any pre-upgrade saved review card!
+  // Prevents an older Apps Script (v2, e.g. 386d3b5) from archiving a Nové_záznamy row without writing `ops`.
+  let verifiedCaps = state.sync.serverCapabilities;
+  if ((isRejection || hasRowOps) && !verifiedCaps?.rowOps) {
+    const ping = await pingSync(url, token);
+    if (!(ping.capabilities?.rowOps || Number(ping.version) >= 3)) {
+      return {
+        conflict: true,
+        upgradeRequired: true,
+        synced: false,
+        state,
+        message: 'Apps Script v Google Tabulce má starší verzi (bez podpory řádkových zápisů). Nejprve aktualizuj apps-script/Code.gs a nasaď Novou verzi, poté návrh znovu schval.',
+      };
+    }
+    verifiedCaps = ping.capabilities || { rowOps: true };
+  }
+
   const reqPayload = {
     token,
     action: 'commit_inbox',
@@ -700,6 +766,7 @@ export async function commitReviewToSheet(state, archiveEntry) {
     archiveRows: [archiveEntry],
     holdRows: [],
     relinkInbox: archiveEntry.relinkInbox || null,
+    rejectParentId: archiveEntry.rejectParentId || null,
   };
   if (isRejection || hasRowOps) {
     reqPayload.ops = ops;
@@ -719,6 +786,7 @@ export async function commitReviewToSheet(state, archiveEntry) {
   }
 
   const next = structuredClone(state);
+  if (verifiedCaps) next.sync.serverCapabilities = verifiedCaps;
   const idMap = res.idMap || {};
   if (Object.keys(idMap).length) {
     applyIdMapToState(next, idMap);
@@ -771,12 +839,42 @@ export async function commitReviewToSheet(state, archiveEntry) {
     const relinkTo = archiveEntry.relinkInbox?.to ? (idMap[archiveEntry.relinkInbox.to] || archiveEntry.relinkInbox.to) : null;
     next.sync.pendingReviews = next.sync.pendingReviews.map(rev => {
       if (rev.fromTsv || rev.fromCoach || rev.fromCanonical) return rev;
-      let match = res.inbox.find(r => r.fingerprint === rev.fingerprint);
-      // If server persisted relinked ID_vazby onto a held child row, refresh its fingerprint + rowNumber cleanly!
-      if (!match && relinkFrom && relinkTo && rev.id) {
-        match = res.inbox.find(r => r.ID === rev.id && r.Typ === rev.typ && r.ID_vazby === relinkTo);
+      const exactMatch = res.inbox.find(r => r.fingerprint === rev.fingerprint);
+      if (exactMatch) {
+        return { ...rev, rowNumber: exactMatch.rowNumber, fingerprint: exactMatch.fingerprint };
       }
-      return match ? { ...rev, rowNumber: match.rowNumber, fingerprint: match.fingerprint } : rev;
+      if (relinkFrom && relinkTo && rev.fingerprint) {
+        // 1. Exact 18-column fingerprint match where ONLY column 4 (ID_vazby) changed relinkFrom -> relinkTo
+        const expectedFp = replaceFingerprintLink(rev.fingerprint, relinkFrom, relinkTo);
+        if (expectedFp) {
+          const exactRelinked = res.inbox.find(r => r.fingerprint === expectedFp);
+          if (exactRelinked) {
+            const updated = {
+              ...rev,
+              rowNumber: exactRelinked.rowNumber,
+              fingerprint: exactRelinked.fingerprint,
+              blockedByParent: null,
+            };
+            if (updated.row) updated.row = { ...updated.row, ID_vazby: relinkTo };
+            if (updated.proposed?.trainingId === relinkFrom) updated.proposed = { ...updated.proposed, trainingId: relinkTo };
+            if (updated.proposed?.firstTrainingId === relinkFrom) updated.proposed = { ...updated.proposed, firstTrainingId: relinkTo };
+            if (updated.proposed?.problemId === relinkFrom) updated.proposed = { ...updated.proposed, problemId: relinkTo };
+            return updated;
+          }
+        }
+        // 2. Another cell (e.g. Známka 4 -> 1) ALSO changed in Nové_záznamy before relink:
+        // NEVER copy the new fingerprint onto the stale preview — rebuild the review preview from the live row!
+        const editedRow = res.inbox.find(r => r.ID === rev.id && r.Typ === rev.typ && r.ID_vazby === relinkTo);
+        if (editedRow) {
+          const rebuilt = reconcileInbox(next, [editedRow], {
+            forceReviewReason: 'Řádek v Nové_záznamy se mezitím změnil — zkontroluj aktualizovaný náhled před potvrzením.',
+          });
+          if (rebuilt.needsReview.length === 1) {
+            return { ...rebuilt.needsReview[0], reviewId: rev.reviewId };
+          }
+        }
+      }
+      return rev;
     });
   }
   return { state: next, synced: true, idMap };

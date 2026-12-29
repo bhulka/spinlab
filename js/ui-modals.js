@@ -358,10 +358,18 @@ export function renderReviewsModal(S) {
       foot: btn('close', 'Zavřít', 'btn primary'),
     };
   }
+  const pendingNewParentIds = new Set(
+    list
+      .filter(o => o.akce === 'Nový' && o.id && ['Trénink', 'Problém', 'Plán'].includes(o.typ))
+      .map(o => o.id)
+  );
   return {
     title: `Ke kontrole z Gemini (${list.length})`,
     body: `<p class="sm">Opatrnější poloautomat zastavil změny přepisující uložené hodnoty, pokusy o uzavření problému nebo nejasnosti. Každou položku schval nebo zamítni.</p>
-      ${list.map((rev, idx) => `<div class="card pad stack smallspace">
+      ${list.map((rev, idx) => {
+        const waitingForParent = Boolean(rev.blockedByParent && pendingNewParentIds.has(rev.blockedByParent));
+        const canApprove = Boolean((rev.diffs?.length || rev.proposed) && !waitingForParent && !rev.blockedByInvalidRow);
+        return `<div class="card pad stack smallspace">
         <div class="between wraprow">
           <div class="chips">${tag(rev.akce, rev.akce === 'Oprava' ? 'amber' : 'lav')}${tag(rev.typ, 'muted')}${rev.id ? tag(rev.id) : ''}</div>
           ${rev.kind === 'close_problem' ? tag('Ochrana problému', 'orange') : ''}
@@ -381,9 +389,14 @@ export function renderReviewsModal(S) {
         ${rev.proposed && !(rev.diffs || []).length ? `<div class="diffbox"><span class="sm">Navržený obsah: ${esc(rev.row?.Poznámka || rev.proposed.name || rev.proposed.finding || '')}</span></div>` : ''}
         <div class="between">
           ${btn(`reject:${idx}`, 'Zamítnout', 'btn danger', 'close')}
-          ${(rev.diffs?.length || rev.proposed) ? btn(`approve:${idx}`, 'Potvrdit a převzít', 'btn primary', 'check') : ''}
+          ${canApprove
+            ? btn(`approve:${idx}`, 'Potvrdit a převzít', 'btn primary', 'check')
+            : waitingForParent
+              ? `<span class="meta">Nejprve rozhodni o ${esc(rev.blockedByParent)}</span>`
+              : ''}
         </div>
-      </div>`).join('')}`,
+      </div>`;
+      }).join('')}`,
     foot: btn('close', 'Zavřít'),
   };
 }
