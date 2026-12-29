@@ -247,24 +247,44 @@ export function isSpeechRecognitionSupported() {
   return Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
 }
 
+let cachedVoices = [];
+
 export function isSpeechSynthesisSupported() {
   return typeof window !== 'undefined' && Boolean(window.speechSynthesis);
 }
 
-export function findCzechVoice() {
-  if (!isSpeechSynthesisSupported()) return null;
+function loadSpeechVoices() {
+  if (!isSpeechSynthesisSupported()) return [];
   try {
-    const voices = window.speechSynthesis.getVoices?.() || [];
-    const czech = voices.filter(v =>
-      /^cs(?:[-_]|$)/i.test(String(v.lang || '')) ||
-      /\b(czech|češtin|česk|jakub|vlasta|anton[ií]n|zuzana)\b/i.test(String(v.name || ''))
-    );
-    if (!czech.length) return null;
-    // Prefer natural / Google / Microsoft Czech neural voices over robotic fallback
-    return czech.find(v => /natural|online|google|vlasta|antonin|zuzana/i.test(v.name)) || czech[0];
+    const list = window.speechSynthesis.getVoices?.() || [];
+    if (list.length) cachedVoices = list;
+    return cachedVoices;
   } catch {
-    return null;
+    return [];
   }
+}
+
+if (isSpeechSynthesisSupported()) {
+  loadSpeechVoices();
+  try {
+    window.speechSynthesis.addEventListener?.('voiceschanged', loadSpeechVoices);
+  } catch {}
+}
+
+export function findCzechVoice() {
+  const voices = loadSpeechVoices();
+  const czech = voices.filter(v =>
+    /^(?:cs|ces|cze)(?:[-_]|$)/i.test(String(v.lang || '')) ||
+    /\b(czech|češtin|česk|jakub|vlasta|anton[ií]n|zuzana)\b/i.test(String(v.name || ''))
+  );
+  if (!czech.length) return null;
+  return czech.find(v => /natural|online|google|vlasta|antonin|zuzana/i.test(v.name)) || czech[0];
+}
+
+export function getSpeechVoiceInfo() {
+  const voices = loadSpeechVoices();
+  const czech = findCzechVoice();
+  return { count: voices.length, czech, langs: [...new Set(voices.map(v => v.lang).filter(Boolean))].slice(0, 4) };
 }
 
 export function stopSpeaking() {
@@ -277,12 +297,15 @@ export function speakCzech(text) {
   if (!text || !isSpeechSynthesisSupported()) return false;
   try {
     const csVoice = findCzechVoice();
-    // NEVER fall back to an English voice reading Czech text!
-    if (!csVoice) return false;
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(String(text));
-    utter.voice = csVoice;
-    utter.lang = csVoice.lang || 'cs-CZ';
+    if (csVoice) {
+      utter.voice = csVoice;
+      utter.lang = csVoice.lang || 'cs-CZ';
+    } else {
+      // On Android (especially Brave), getVoices() can be empty even when Android system TTS is Czech
+      utter.lang = 'cs-CZ';
+    }
     utter.rate = 1.0;
     window.speechSynthesis.speak(utter);
     return true;

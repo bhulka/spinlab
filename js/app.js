@@ -1,7 +1,7 @@
 import {
   askCoach,
   coachRowsToInboxFormat,
-  findCzechVoice,
+  getSpeechVoiceInfo,
   speakCzech,
   startAudioRecorder,
   startCzechDictation,
@@ -737,19 +737,27 @@ function handleAction(cmd) {
       const m = coach.messages[k];
       if (m) {
         const ok = speakCzech([m.text, m.followUpQuestion].filter(Boolean).join(' '));
-        if (!ok) toast('V tomto prohlížeči/zařízení není nainstalovaný český hlas pro předčítání.');
+        if (!ok) toast('Předčítání není v tomto prohlížeči podporováno.');
       }
       break;
     }
-    case 'coachvoice':
-      if (!coach.speakReplies && !findCzechVoice()) {
-        toast('V tomto zařízení není nainstalovaný český hlas (anglický hlas vypínám, aby nekomolil češtinu).');
-        break;
-      }
+    case 'coachvoice': {
       coach.speakReplies = !coach.speakReplies;
-      if (!coach.speakReplies) stopSpeaking();
+      if (!coach.speakReplies) {
+        stopSpeaking();
+      } else {
+        const info = getSpeechVoiceInfo();
+        if (info.czech) {
+          toast(`Čtení zapnuto (${info.czech.name}).`);
+        } else if (info.count === 0) {
+          toast('Čtení zapnuto (použije výchozí systémový hlas telefonu).');
+        } else {
+          toast(`Čtení zapnuto, prohlížeč ale hlásí jen hlasy: ${info.langs.join(', ')} (v Brave bývá potřeba Chrome).`);
+        }
+      }
       refreshCoachDialog();
       break;
+    }
     case 'coachretry': {
       const req = coach.lastFailedRequest;
       if (req) sendCoachMessage(req);
