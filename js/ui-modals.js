@@ -571,7 +571,10 @@ export function renderCoachModal(S, coach) {
       </div>
       ${!configured ? hint('<b>Připoj nejdřív Google Tabulku</b>Hlasový trenér volá Gemini bezpečně přes tvůj Apps Script v Tabulce. Otevři Nastavení a ulož URL a tajný klíč.', 'warn') + btn('settings', 'Otevřít Nastavení', 'btn primary', 'gear') : ''}
       ${coach.missingKey ? hint('<b>Chybí Gemini API klíč v Tabulce</b>1) Vygeneruj si bezplatný klíč na <code>aistudio.google.com/apikey</code> (stačí prázdný projekt).<br>2) Otevři svou Google Tabulku → menu <b>SpinLab → Nastavit Gemini API klíč</b> a klíč vlož.<br>3) Vrať se sem a zkus to znovu.', 'amber') : ''}
-      ${coach.lastError && !coach.missingKey ? hint(`<b>Nepodařilo se spojit s trenérem</b>${esc(coach.lastError)}`, 'warn') : ''}
+      ${coach.lastError && !coach.missingKey ? `<div class="note warn stack smallspace">
+        <div><b>Nepodařilo se spojit s trenérem</b>${esc(coach.lastError)}</div>
+        ${coach.lastFailedRequest ? btn('coachretry', 'Zkusit odeslat znovu', 'btn primary', 'reload', coach.busy ? 'disabled' : '') : ''}
+      </div>` : ''}
       ${threadHtml}
       ${proposalHtml}
       ${configured ? `<div class="stack smallspace split">

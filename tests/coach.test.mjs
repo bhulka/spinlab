@@ -218,6 +218,38 @@ test('Code.gs coach endpoint reports missing Gemini API key cleanly', async t =>
   );
 });
 
+test('Code.gs coach endpoint automatically retries 503 overload and falls back to live Flash model', async t => {
+  const api = simulateCoachServer(t);
+  let calls = 0;
+  api.ctx.UrlFetchApp.fetch = (url, opts) => {
+    calls++;
+    if (url.includes('/v1beta/models?pageSize=')) {
+      return {
+        getResponseCode: () => 200,
+        getContentText: () => JSON.stringify({
+          models: [
+            { name: 'models/gemini-3.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/gemini-3.5-flash', supportedGenerationMethods: ['generateContent'] },
+          ],
+        }),
+      };
+    }
+    if (url.includes('gemini-3.5-flash-lite')) {
+      return { getResponseCode: () => 503, getContentText: () => JSON.stringify({ error: { message: 'High demand' } }) };
+    }
+    return {
+      getResponseCode: () => 200,
+      getContentText: () => JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify({ reply: 'Záložní model odpověděl.', rows: [] }) }] } }],
+      }),
+    };
+  };
+  const res = await askCoach(online(ready()), { message: 'Ahoj trenére' });
+  assert.equal(res.model, 'gemini-3.5-flash');
+  assert.equal(res.reply, 'Záložní model odpověděl.');
+  assert.ok(calls >= 4, 'Should retry primary model, query live models, and succeed on fallback');
+});
+
 test('UI voice coach flow opens dialog, previews proposed rows, and routes guarded edits to poloautomat', async t => {
   simulateCoachServer(t, {
     geminiReply: {

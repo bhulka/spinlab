@@ -251,6 +251,22 @@ export function isSpeechSynthesisSupported() {
   return typeof window !== 'undefined' && Boolean(window.speechSynthesis);
 }
 
+export function findCzechVoice() {
+  if (!isSpeechSynthesisSupported()) return null;
+  try {
+    const voices = window.speechSynthesis.getVoices?.() || [];
+    const czech = voices.filter(v =>
+      /^cs(?:[-_]|$)/i.test(String(v.lang || '')) ||
+      /\b(czech|češtin|česk|jakub|vlasta|anton[ií]n|zuzana)\b/i.test(String(v.name || ''))
+    );
+    if (!czech.length) return null;
+    // Prefer natural / Google / Microsoft Czech neural voices over robotic fallback
+    return czech.find(v => /natural|online|google|vlasta|antonin|zuzana/i.test(v.name)) || czech[0];
+  } catch {
+    return null;
+  }
+}
+
 export function stopSpeaking() {
   try {
     if (isSpeechSynthesisSupported()) window.speechSynthesis.cancel();
@@ -258,17 +274,21 @@ export function stopSpeaking() {
 }
 
 export function speakCzech(text) {
-  if (!text || !isSpeechSynthesisSupported()) return;
+  if (!text || !isSpeechSynthesisSupported()) return false;
   try {
+    const csVoice = findCzechVoice();
+    // NEVER fall back to an English voice reading Czech text!
+    if (!csVoice) return false;
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(String(text));
-    utter.lang = 'cs-CZ';
-    utter.rate = 1.03;
-    const voices = window.speechSynthesis.getVoices?.() || [];
-    const csVoice = voices.find(v => /^cs/i.test(v.lang));
-    if (csVoice) utter.voice = csVoice;
+    utter.voice = csVoice;
+    utter.lang = csVoice.lang || 'cs-CZ';
+    utter.rate = 1.0;
     window.speechSynthesis.speak(utter);
-  } catch {}
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function blobToBase64(blob) {

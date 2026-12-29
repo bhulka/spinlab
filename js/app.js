@@ -1,6 +1,7 @@
 import {
   askCoach,
   coachRowsToInboxFormat,
+  findCzechVoice,
   speakCzech,
   startAudioRecorder,
   startCzechDictation,
@@ -89,9 +90,10 @@ const coach = {
   recLevel: 0,
   heardVoice: false,
   dictating: false,
-  speakReplies: true,
+  speakReplies: false,
   missingKey: false,
   lastError: '',
+  lastFailedRequest: null,
   pendingRows: [],
   recorderHandle: null,
   dictHandle: null,
@@ -138,6 +140,7 @@ async function sendCoachMessage({ text = '', audio = null, audioLabel = '' } = {
   coach.busy = true;
   coach.missingKey = false;
   coach.lastError = '';
+  coach.lastFailedRequest = null;
   refreshCoachDialog();
 
   try {
@@ -169,6 +172,7 @@ async function sendCoachMessage({ text = '', audio = null, audioLabel = '' } = {
       persist(false);
     }
     coach.lastError = err.message || 'Trenér neodpověděl (zkontroluj připojení).';
+    coach.lastFailedRequest = { text: cleanText, audio, audioLabel };
     coach.messages.pop();
     if (cleanText) coach.draft = cleanText;
     toast(coach.lastError);
@@ -731,20 +735,33 @@ function handleAction(cmd) {
     }
     case 'coachspeak': {
       const m = coach.messages[k];
-      if (m) speakCzech([m.text, m.followUpQuestion].filter(Boolean).join(' '));
+      if (m) {
+        const ok = speakCzech([m.text, m.followUpQuestion].filter(Boolean).join(' '));
+        if (!ok) toast('V tomto prohlížeči/zařízení není nainstalovaný český hlas pro předčítání.');
+      }
       break;
     }
     case 'coachvoice':
+      if (!coach.speakReplies && !findCzechVoice()) {
+        toast('V tomto zařízení není nainstalovaný český hlas (anglický hlas vypínám, aby nekomolil češtinu).');
+        break;
+      }
       coach.speakReplies = !coach.speakReplies;
       if (!coach.speakReplies) stopSpeaking();
       refreshCoachDialog();
       break;
+    case 'coachretry': {
+      const req = coach.lastFailedRequest;
+      if (req) sendCoachMessage(req);
+      break;
+    }
     case 'coachclear':
       cleanupCoachMedia();
       coach.messages = [];
       coach.pendingRows = [];
       coach.draft = '';
       coach.lastError = '';
+      coach.lastFailedRequest = null;
       refreshCoachDialog();
       break;
     case 'coachdiscard':

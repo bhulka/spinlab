@@ -1404,7 +1404,7 @@ function handleCoach_(ss, body, props) {
 
   const sheetVolna = computeVolnaId_(ss);
   const mergedVolna = mergeVolnaId_(sheetVolna, body.context && body.context.volnaId);
-  const model = String(props.getProperty(PROP_GEMINI_MODEL) || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+  const primaryModel = String(props.getProperty(PROP_GEMINI_MODEL) || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
 
   const contents = [];
   const hist = Array.isArray(body.history) ? body.history.slice(-8) : [];
@@ -1434,17 +1434,49 @@ function handleCoach_(ss, body, props) {
     },
   };
 
-  const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
-  const resp = UrlFetchApp.fetch(endpoint, {
-    method: 'post',
-    contentType: 'application/json',
-    headers: { 'x-goog-api-key': apiKey },
-    payload: JSON.stringify(reqBody),
-    muteHttpExceptions: true,
-  });
+  const callModel = function(mName) {
+    const endpoint = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(mName) + ':generateContent';
+    const resp = UrlFetchApp.fetch(endpoint, {
+      method: 'post',
+      contentType: 'application/json',
+      headers: { 'x-goog-api-key': apiKey },
+      payload: JSON.stringify(reqBody),
+      muteHttpExceptions: true,
+    });
+    return { model: mName, status: resp.getResponseCode(), rawText: resp.getContentText() };
+  };
 
-  const status = resp.getResponseCode();
-  const rawText = resp.getContentText();
+  const pauseMs = function(ms) {
+    if (typeof Utilities !== 'undefined' && typeof Utilities.sleep === 'function') {
+      Utilities.sleep(ms);
+    }
+  };
+
+  // Try primary model with 1 automatic retry on transient 503/429 overload
+  let attempt = callModel(primaryModel);
+  if (attempt.status === 503 || attempt.status === 429) {
+    pauseMs(1200);
+    attempt = callModel(primaryModel);
+  }
+
+  // If primary model is still overloaded (503/429) or unavailable (404), query live available Flash models and fall back automatically!
+  if (attempt.status === 503 || attempt.status === 429 || attempt.status === 404) {
+    const fallbacks = listFallbackFlashModels_(apiKey, primaryModel);
+    for (let i = 0; i < fallbacks.length; i++) {
+      const alt = callModel(fallbacks[i]);
+      if (alt.status >= 200 && alt.status < 300) {
+        attempt = alt;
+        break;
+      }
+      if (attempt.status === 404 && alt.status !== 404) {
+        attempt = alt;
+      }
+    }
+  }
+
+  const model = attempt.model;
+  const status = attempt.status;
+  const rawText = attempt.rawText;
   if (status < 200 || status >= 300) {
     let apiErr = '';
     try {
@@ -1455,10 +1487,13 @@ function handleCoach_(ss, body, props) {
       return { ok: false, error: 'Neplatný Gemini API klíč (HTTP ' + status + '). Zkontroluj klíč v menu SpinLab → Nastavit Gemini API klíč.' };
     }
     if (status === 429) {
-      return { ok: false, error: 'Dočasně vyčerpán limit Gemini API (HTTP 429). Zkus to za chvilku.' };
+      return { ok: false, error: 'Dočasně vyčerpán bezplatný limit Gemini API (HTTP 429). Zkus to prosím za chvilku.' };
+    }
+    if (status === 503) {
+      return { ok: false, error: 'Servery Gemini jsou právě krátkodobě přetížené (HTTP 503). Zkus za pár sekund kliknout na „Zkusit znovu“.' };
     }
     if (status === 404) {
-      return { ok: false, error: 'Model „' + model + '“ není dostupný (HTTP 404). V Google Tabulce zvol menu SpinLab → Vybrat model Gemini a zadej aktuální model (např. gemini-3.5-flash-lite).' + (apiErr ? ' Detail: ' + apiErr : '') };
+      return { ok: false, error: 'Model „' + model + '“ není dostupný (HTTP 404). V Google Tabulce zvol menu SpinLab → Vybrat model Gemini a zadej aktuální model.' + (apiErr ? ' Detail: ' + apiErr : '') };
     }
     return { ok: false, error: 'Chyba Gemini API (HTTP ' + status + ')' + (apiErr ? ': ' + apiErr : '.') };
   }
@@ -1502,4 +1537,32 @@ function handleCoach_(ss, body, props) {
     rows: sanitizeCoachRows_(parsed.rows),
     volnaId: mergedVolna,
   };
+}
+
+function listFallbackFlashModels_(apiKey, excludeModel) {
+  try {
+    const resp = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=50', {
+      method: 'get',
+      headers: { 'x-goog-api-key': apiKey },
+      muteHttpExceptions: true,
+    });
+    if (resp.getResponseCode() < 200 || resp.getResponseCode() >= 300) return [];
+    const data = JSON.parse(resp.getContentText());
+    const models = Array.isArray(data && data.models) ? data.models : [];
+    const candidates = [];
+    models.forEach(function(m) {
+      const name = String(m && m.name || '').replace(/^models\//, '');
+      const methods = Array.isArray(m && m.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
+      if (!name || name === excludeModel) return;
+      if (methods.indexOf('generateContent') === -1) return;
+      if (/^gemini-.*flash/i.test(name) && !/image|tts|audio|live|thinking|exp|2\.0/i.test(name)) {
+        candidates.push(name);
+      }
+    });
+    // Prefer newer versions first (lexicographic descending works cleanly for gemini-3.x > gemini-2.x)
+    candidates.sort().reverse();
+    return candidates.slice(0, 3);
+  } catch (e) {
+    return [];
+  }
 }
