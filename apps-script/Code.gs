@@ -20,6 +20,7 @@ const PROP_HASH_PREFIX = 'SPINLAB_HASH_';
 const PROP_OP_LOG = 'SPINLAB_OP_LOG';
 const PROP_DRAFT_MAP = 'SPINLAB_DRAFT_MAP';
 const DRAFT_SHEET_NAME = '_SpinLab_Drafts';
+const DRAFT_ID_HEADER = '_SpinLab_Draft_ID';
 const PROP_GEMINI_KEY = 'SPINLAB_GEMINI_API_KEY';
 const PROP_GEMINI_MODEL = 'SPINLAB_GEMINI_MODEL';
 const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
@@ -805,33 +806,52 @@ function handleCommitInbox_(ss, body) {
     if (parentInboxKey && effectiveOps.length > 0) {
       const draftMap = loadDraftMap_(ss);
       const prevParent = draftMap[parentInboxKey];
-      if (prevParent && prevParent.id && prevParent.table && TABLE_META[prevParent.table]) {
-        const checkSt = inspectTableRows_(ss, prevParent.table);
-        if (checkSt.byId[prevParent.id]) {
-          reusedParentId = prevParent.id;
+      const typToTable = { 'Trénink': 'treninky', 'Problém': 'problemy', 'Plán': 'priprava', 'Hodnocení': 'hodnoceni' };
+      const parentTable = (prevParent && prevParent.table && TABLE_META[prevParent.table])
+        ? prevParent.table
+        : (typToTable[archResolved.matched[0].inboxRow.Typ] || '');
+      if (parentTable) {
+        const checkSt = inspectTableRows_(ss, parentTable);
+        let foundParentId = '';
+        let foundParentHash = '';
+        let needsParentRepair = false;
+        if (prevParent && prevParent.id && checkSt.byId[prevParent.id]) {
+          foundParentId = prevParent.id;
+          foundParentHash = prevParent.hash || '';
+        } else if (checkSt.byDraftId && checkSt.byDraftId[parentInboxKey]) {
+          foundParentId = checkSt.byDraftId[parentInboxKey].id;
+          foundParentHash = checkSt.byDraftId[parentInboxKey].hash || '';
+          needsParentRepair = true;
+        }
+        if (foundParentId) {
+          reusedParentId = foundParentId;
           idMap[String(relinkReq.to).trim()] = reusedParentId;
           effectiveOps = effectiveOps.filter(op => !(op.op === 'create' && op.id === String(relinkReq.to).trim()));
+          if (needsParentRepair) {
+            const repairParentMap = {};
+            repairParentMap[parentInboxKey] = { table: parentTable, id: reusedParentId, hash: foundParentHash };
+            recordDraftIds_(ss, repairParentMap);
+          }
         }
       }
     }
     if (effectiveOps.length > 0) {
-      const opRes = applyRowOps_(ss, effectiveOps, { force: Boolean(body.force) });
+      const opOpts = { force: Boolean(body.force) };
+      if (parentInboxKey && !reusedParentId) {
+        const reqTo = String(relinkReq.to).trim();
+        const parentCreateOp = effectiveOps.find(op => op.op === 'create' && op.id === reqTo);
+        if (parentCreateOp) {
+          opOpts.draftKeys = {};
+          opOpts.draftKeys[parentCreateOp.table + ':' + reqTo] = parentInboxKey;
+        }
+      }
+      const opRes = applyRowOps_(ss, effectiveOps, opOpts);
       if (!opRes.ok) {
         opRes.inbox = liveInbox;
         return opRes;
       }
       idMap = Object.assign(idMap, opRes.idMap || {});
       katalogChanged = Boolean(opRes.katalogChanged);
-    }
-    if (parentInboxKey && !reusedParentId) {
-      const reqTo = String(relinkReq.to).trim();
-      const mintedParentId = idMap[reqTo] || reqTo;
-      const parentOp = body.ops.find(op => op.op === 'create' && (op.id === reqTo || op.id === mintedParentId));
-      if (parentOp && mintedParentId) {
-        const parentMap = {};
-        parentMap[parentInboxKey] = { table: parentOp.table, id: mintedParentId, hash: '' };
-        recordDraftIds_(ss, parentMap);
-      }
     }
   } else if (body.data) {
     writeCanonicalData_(ss, body.data);
@@ -958,6 +978,56 @@ const TABLE_META = {
 
 function isLocalDraftId_(id) {
   return /^L-(?:TR|PR|P|H)-/i.test(String(id || '').trim());
+}
+
+function encodeDraftCell_(draftId, hash) {
+  const id = String(draftId || '').trim();
+  if (!id) return '';
+  const h = String(hash || '').trim();
+  if (isLocalDraftId_(id)) {
+    return h ? id + '|' + h : id;
+  }
+  return JSON.stringify({ d: id, h: h });
+}
+
+function parseDraftCell_(raw) {
+  const s = raw === null || raw === undefined ? '' : String(raw).trim();
+  if (!s) return null;
+  if (s.charAt(0) === '{') {
+    try {
+      const obj = JSON.parse(s);
+      const d = obj && obj.d ? String(obj.d) : '';
+      if (d) return { draftId: d, hash: String(obj.h || '').trim() };
+    } catch (e) {
+      return null;
+    }
+  }
+  const sep = s.indexOf('|');
+  if (sep > 0) {
+    const d = s.slice(0, sep).trim();
+    const h = s.slice(sep + 1).trim();
+    if (d) return { draftId: d, hash: h };
+  }
+  return { draftId: s, hash: '' };
+}
+
+function ensureDraftIdColumn_(st) {
+  if (st.draftColIdx >= 0) return st.draftColIdx;
+  const colIdx = st.lastCol;
+  // Write the header cell BEFORE any data rows are appended so a failure here leaves zero partial rows.
+  st.ws.getRange(1, colIdx + 1, 1, 1).setValue(DRAFT_ID_HEADER);
+  if (typeof st.ws.hideColumns === 'function') {
+    try { st.ws.hideColumns(colIdx + 1); } catch (e) {}
+  }
+  st.draftColIdx = colIdx;
+  st.lastCol = colIdx + 1;
+  return colIdx;
+}
+
+function effectiveDraftKeyForAppend_(o) {
+  if (o.draftKey && o.finalId) return o.draftKey;
+  if (isLocalDraftId_(o.id) && o.finalId && o.finalId !== o.id) return o.id;
+  return '';
 }
 
 function loadOpLog_() {
@@ -1104,8 +1174,10 @@ function inspectTableRows_(ss, tableKey) {
     const found = headerRow.indexOf(h);
     return found >= 0 ? found : idx;
   });
+  const draftColIdx = headerRow.indexOf(DRAFT_ID_HEADER);
   const tz = ss.getSpreadsheetTimeZone();
   const byId = {};
+  const byDraftId = {};
   const lastRow = ws.getLastRow();
   if (lastRow >= 2) {
     const rawValues = ws.getRange(2, 1, lastRow - 1, lastCol).getValues();
@@ -1118,20 +1190,27 @@ function inspectTableRows_(ss, tableKey) {
       });
       const recId = String(obj[meta.idHeader] || '').trim();
       if (!recId) continue;
-      byId[recId] = { rowNum: i + 2, rawRow: rawRow, obj: obj, hash: hashRecord_(tableKey, obj) };
+      const draftMeta = draftColIdx >= 0 ? parseDraftCell_(rawRow[draftColIdx]) : null;
+      const rowHash = hashRecord_(tableKey, obj);
+      byId[recId] = { rowNum: i + 2, rawRow: rawRow, obj: obj, hash: rowHash, draftMeta: draftMeta };
+      if (draftMeta && draftMeta.draftId && !byDraftId[draftMeta.draftId]) {
+        byDraftId[draftMeta.draftId] = { id: recId, hash: draftMeta.hash || '', rowNum: i + 2 };
+      }
     }
   }
-  return { ws: ws, meta: meta, lastCol: lastCol, colPositions: colPositions, byId: byId };
+  return { ws: ws, meta: meta, lastCol: lastCol, colPositions: colPositions, draftColIdx: draftColIdx, byId: byId, byDraftId: byDraftId };
 }
 
 function applyRowOps_(ss, rawOps, opts) {
   opts = opts || {};
+  const draftKeys = opts.draftKeys || {};
   const ops = (rawOps || []).map(o => ({
     table: o.table,
     op: o.op || 'upsert',
     id: String(o.id || '').trim(),
     row: o.row ? Object.assign({}, o.row) : null,
     expectedRowHash: o.expectedRowHash || null,
+    draftKey: draftKeys[o.table + ':' + String(o.id || '').trim()] || '',
   })).filter(o => o.table && TABLE_META[o.table]);
 
   if (!ops.length) return { ok: true, idMap: {}, katalogChanged: false };
@@ -1194,20 +1273,35 @@ function applyRowOps_(ss, rawOps, opts) {
       o.finalId = o.id;
       return;
     }
-    // Per-record draft idempotency: if this exact local draft ID was ALREADY committed to this sheet
-    // (e.g. lost network reply + new edit, or partial multi-sheet write failure), reuse its canonical ID
-    // and check in Phase 3b whether content is identical (skipWrite) or edited (safe in-place update)!
-    if (isLocalDraftId_(o.id) && draftMap[o.id]) {
-      const entry = draftMap[o.id];
-      const prevId = entry.id;
-      const tableMatches = !entry.table || entry.table === o.table;
-      if (tableMatches && prevId && st.byId[prevId]) {
-        idMap[o.id] = prevId;
-        o.finalId = prevId;
-        if (o.row) o.row[st.meta.idHeader] = prevId;
-        o.existingDraftEntry = entry;
+    // Per-record draft idempotency: recover from _SpinLab_Drafts OR atomically embedded _SpinLab_Draft_ID cell
+    // so a crash between row setValues() and recordDraftIds_() can NEVER duplicate a row!
+    if (isLocalDraftId_(o.id)) {
+      const mapEntry = draftMap[o.id];
+      const rowEntry = st.byDraftId && st.byDraftId[o.id] ? st.byDraftId[o.id] : null;
+      let resolvedEntry = null;
+
+      if (mapEntry && (!mapEntry.table || mapEntry.table === o.table) && mapEntry.id && st.byId[mapEntry.id]) {
+        const useRowHash = rowEntry && rowEntry.id === mapEntry.id && rowEntry.hash;
+        resolvedEntry = {
+          table: o.table,
+          id: mapEntry.id,
+          hash: useRowHash ? rowEntry.hash : (mapEntry.hash || ''),
+        };
+        if (!mapEntry.table || (useRowHash && mapEntry.hash !== rowEntry.hash)) {
+          o.needsDraftRepair = true;
+        }
+      } else if (rowEntry && rowEntry.id && st.byId[rowEntry.id]) {
+        resolvedEntry = { table: o.table, id: rowEntry.id, hash: rowEntry.hash || '' };
+        o.needsDraftRepair = true;
+      }
+
+      if (resolvedEntry) {
+        idMap[o.id] = resolvedEntry.id;
+        o.finalId = resolvedEntry.id;
+        if (o.row) o.row[st.meta.idHeader] = resolvedEntry.id;
+        o.existingDraftEntry = resolvedEntry;
         hadDraftMatch = true;
-        reservedByTable[o.table][prevId] = true;
+        reservedByTable[o.table][resolvedEntry.id] = true;
         return;
       }
     }
@@ -1301,9 +1395,28 @@ function applyRowOps_(ss, rawOps, opts) {
     const list = opsByTable[tableKey];
     const appends = [];
     const deleteRowNums = [];
+    const repairMappings = {};
+    const needsDraftCol = meta.prefix && list.some(o => {
+      if (o.skipWrite || o.op === 'delete' || !o.row) return false;
+      const existing = st.byId[o.finalId];
+      if (existing) return Boolean(o.updateDraftHash && isLocalDraftId_(o.id));
+      return Boolean(effectiveDraftKeyForAppend_(o));
+    });
+    if (needsDraftCol) {
+      ensureDraftIdColumn_(st);
+    }
 
     list.forEach(o => {
-      if (o.skipWrite) return;
+      if (o.skipWrite) {
+        if (o.needsDraftRepair && isLocalDraftId_(o.id) && o.finalId) {
+          repairMappings[o.id] = {
+            table: tableKey,
+            id: o.finalId,
+            hash: (o.existingDraftEntry && o.existingDraftEntry.hash) || (o.row ? hashRecord_(tableKey, o.row) : ''),
+          };
+        }
+        return;
+      }
       const existing = st.byId[o.finalId];
       if (o.op === 'delete') {
         if (existing) deleteRowNums.push(existing.rowNum);
@@ -1312,6 +1425,9 @@ function applyRowOps_(ss, rawOps, opts) {
       if (!o.row) return;
       if (existing) {
         const rowValues = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, existing.rawRow, o.row, existing.rowNum, meta);
+        if (o.updateDraftHash && isLocalDraftId_(o.id) && st.draftColIdx >= 0) {
+          rowValues[st.draftColIdx] = encodeDraftCell_(o.id, o.updateDraftHash);
+        }
         ws.getRange(existing.rowNum, 1, 1, st.lastCol).setValues([rowValues]);
         if (o.updateDraftHash && isLocalDraftId_(o.id)) {
           const upd = {};
@@ -1329,26 +1445,32 @@ function applyRowOps_(ss, rawOps, opts) {
 
     if (appends.length) {
       const startRow = Math.max(2, ws.getLastRow() + 1);
-      const matrix = appends.map((o, idx) =>
-        buildSheetRow_(meta.headers, st.colPositions, st.lastCol, null, o.row, startRow + idx, meta)
-      );
-      ws.getRange(startRow, 1, matrix.length, st.lastCol).setValues(matrix);
-      // Persist draft->canonical mapping + writtenHash IMMEDIATELY after setValues succeeds
-      // and BEFORE optional formatting (setNumberFormat) so a formatting error can NEVER duplicate rows!
-      const tableDraftMappings = {};
-      appends.forEach(o => {
-        if (isLocalDraftId_(o.id) && o.finalId && o.finalId !== o.id) {
-          tableDraftMappings[o.id] = {
+      const tableDraftMappings = Object.assign({}, repairMappings);
+      const matrix = appends.map((o, idx) => {
+        const rowValues = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, null, o.row, startRow + idx, meta);
+        const dk = effectiveDraftKeyForAppend_(o);
+        if (dk && st.draftColIdx >= 0) {
+          const rowHash = o.row ? hashRecord_(tableKey, o.row) : '';
+          rowValues[st.draftColIdx] = encodeDraftCell_(dk, rowHash);
+          tableDraftMappings[dk] = {
             table: tableKey,
             id: o.finalId,
-            hash: o.row ? hashRecord_(tableKey, o.row) : '',
+            hash: rowHash,
           };
         }
+        return rowValues;
       });
+      // Write canonical row data AND stable draft ID + hash atomically in the SAME setValues() call!
+      ws.getRange(startRow, 1, matrix.length, st.lastCol).setValues(matrix);
+      // Mirror/heal mappings in _SpinLab_Drafts immediately after setValues succeeds
+      // and BEFORE optional formatting (setNumberFormat). Even if this call fails, the row's
+      // _SpinLab_Draft_ID cell guarantees duplicate-free recovery and registry healing on retry.
       recordDraftIds_(ss, tableDraftMappings);
       if (meta.percentCol) {
         ws.getRange(startRow, st.colPositions[meta.percentCol - 1] + 1, matrix.length, 1).setNumberFormat('0%');
       }
+    } else if (Object.keys(repairMappings).length) {
+      recordDraftIds_(ss, repairMappings);
     }
 
     if (deleteRowNums.length) {
