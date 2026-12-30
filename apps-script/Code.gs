@@ -87,6 +87,7 @@ const HEADERS = {
 function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('SpinLab')
+    .addItem('Zapnout hlas a zobrazit klíč', 'spinlabHlasZapnout')
     .addItem('Zobrazit tajný klíč', 'zobrazitTajnyKlic')
     .addItem('Vygenerovat nový klíč', 'resetujTokenSpinLab')
     .addItem('Přepočítat statistiky', 'prepocitatStatistikyMenu')
@@ -276,6 +277,7 @@ function doPost(e) {
   try {
     const raw = e && e.postData && e.postData.contents ? e.postData.contents : '{}';
     const body = JSON.parse(raw);
+    if (body && body.action === 'voice_snapshot_v1') return spinlabHlasOdpoved_(body);
     const props = PropertiesService.getScriptProperties();
     const expected = props.getProperty(PROP_TOKEN);
 
@@ -1948,5 +1950,233 @@ function listFallbackFlashModels_(apiKey, excludeModel) {
     return candidates.slice(0, 3);
   } catch (e) {
     return [];
+  }
+}
+
+/** @OnlyCurrentDoc
+ * SpinLab – hlasové čtení. V projektu smí být pouze jedna kopie.
+ * Pokud už používáte úplný Code.gs s touto funkcí, další soubor nepřidávejte.
+ * Jen při doplnění staršího skriptu bez hlasového čtení postupujte následovně.
+ * Do doPost(e) hned za const body = JSON.parse(raw); vložte řádek
+ * if (body && body.action === 'voice_snapshot_v1') return spinlabHlasOdpoved_(body);
+ */
+const SL_HLAS_POLE = {
+ "profil": [
+  "Profil",
+  "Klíč",
+  "Položka",
+  "Hodnota"
+ ],
+ "cile": [
+  "Cíle",
+  "ID",
+  "Priorita",
+  "Dlouhodobý_cíl",
+  "Související_kódy",
+  "Ukazatel_pokroku",
+  "Aktivní"
+ ],
+ "problemy": [
+  "Problémy",
+  "ID",
+  "První_trénink",
+  "Datum_vzniku",
+  "Kód_tématu",
+  "Situace",
+  "Stav",
+  "Zjištění",
+  "Upřesnění",
+  "Příčina",
+  "Doporučené_cvičení",
+  "Ověření",
+  "Vývoj",
+  "Poslední_změna"
+ ],
+ "cviceni": [
+  "Plány",
+  "ID_bloku",
+  "Plán",
+  "Název_plánu",
+  "Pořadí",
+  "Cvičení",
+  "Kód_tématu",
+  "Priorita",
+  "Minuty",
+  "Rozsah",
+  "Pauza",
+  "Zadání",
+  "Aktivní"
+ ],
+ "treninky": [
+  "Tréninky",
+  "ID",
+  "Datum",
+  "Část_dne",
+  "Plán",
+  "ID_přípravy",
+  "Název",
+  "Minuty",
+  "Zápasy"
+ ],
+ "hodnoceni": [
+  "Hodnocení",
+  "ID",
+  "ID_tréninku",
+  "Datum",
+  "Kód_tématu",
+  "Téma",
+  "Situace",
+  "Známka",
+  "Pozorování"
+ ],
+ "katalog": [
+  "Katalog",
+  "Kód",
+  "Oblast",
+  "Téma",
+  "Kdy_vybrat",
+  "Otázka_k_hodnocení",
+  "Aktivní"
+ ],
+ "priprava": [
+  "Příprava",
+  "ID",
+  "Datum",
+  "Část_dne",
+  "Stav",
+  "Název",
+  "ID_bloků",
+  "Minuty",
+  "Kód_tématu",
+  "Vazba_problém",
+  "ID_tréninku"
+ ]
+};
+const SL_HLAS_PROFIL = ["styl","drevo","fh_potah","bh_potah","zasada","pohyb","bezpecnost"];
+const SL_HLAS = 'SPINLAB_VOICE_1_';
+
+function spinlabHlasNacti_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) throw Error('Spusťte z projektu vázaného na tabulku SpinLab.');
+  const tz = ss.getSpreadsheetTimeZone();
+  const data = {};
+  const utc = new Date().toISOString();
+  for (const [area, [name,...fields]] of Object.entries(SL_HLAS_POLE)) {
+    const sheet = ss.getSheetByName(name);
+    if (!sheet || !sheet.getLastRow()) throw Error('Chybí list nebo záhlaví ' + name);
+    const n = sheet.getLastRow(), w = sheet.getLastColumn();
+    if (w > 150 || n*w > 400000) throw Error('Příliš velký list ' + name);
+    const rows = sheet.getRange(1,1,n,w).getValues();
+    const header = rows.shift().map(x=>String(x).trim());
+    const ix = fields.map(f=>{
+      const i = header.indexOf(f);
+      if (i<0 || header.lastIndexOf(f)!==i) throw Error('Zkontrolujte sloupec '+name+' / '+f);
+      return i;
+    });
+    data[area] = [];
+    for (const row of rows) {
+      const id = String(row[ix[0]] ?? '').trim();
+      if (!id || (area==='profil' && !SL_HLAS_PROFIL.includes(id))) continue;
+      const item = {};
+      fields.forEach((f,i)=>{
+        const value = row[ix[i]];
+        const v = value instanceof Date ? Utilities.formatDate(value,tz,'yyyy-MM-dd') : String(value == null ? '' : value).trim();
+        if (v.length>4000) throw Error('Příliš dlouhé pole '+name+' / '+f);
+        if (v) item[f] = v;
+      });
+      data[area].push(item);
+    }
+  }
+  const json = JSON.stringify({format:'spinlab-1',utc,data});
+  if (Utilities.newBlob(json).getBytes().length > 1500000) throw Error('Deník je příliš velký pro hlasový přehled.');
+  return json;
+}
+function spinlabHlasUloz_(p) {
+  const json = spinlabHlasNacti_();
+  const packed = Utilities.base64Encode(Utilities.gzip(Utilities.newBlob(json,'application/json','data.json')).getBytes());
+  if (packed.length > 200000) throw Error('Překročena velikost hlasového přehledu.');
+  const slot = p.getProperty(SL_HLAS+'active')==='a'?'b':'a';
+  const prefix = SL_HLAS+slot;
+  const parts = [];
+  for (let i=0; i<packed.length; i+=8000) parts.push(packed.slice(i,i+8000));
+  // Vyhraď místo i pro příští obnovu. Aktivní verzi ponech až do přepnutí.
+  const props = p.getProperties();
+  let activeBytes = 0, otherBytes = 0;
+  for (const [k,v] of Object.entries(props)) {
+    const m = k.startsWith(SL_HLAS) && /^([ab])(\d+)$/.exec(k.slice(SL_HLAS.length));
+    if (!m) otherBytes += Utilities.newBlob(k+v).getBytes().length;
+    else if (m[1] !== slot) activeBytes += v.length;
+    else if (Number(m[2]) >= parts.length) p.deleteProperty(k);
+  }
+  if (otherBytes + packed.length + Math.max(activeBytes, packed.length) + 8000 > 500000)
+    throw Error('Nedostatek místa pro bezpečnou obnovu hlasového přehledu.');
+  const batch = {};
+  parts.forEach((s,i)=>batch[prefix+i]=s);
+  batch[prefix+'N'] = String(parts.length);
+  p.setProperties(batch,false);
+  p.setProperty(SL_HLAS+'active',slot);
+}
+function spinlabHlasZamek_(fn) {
+  const lock=LockService.getScriptLock();
+  try {lock.waitLock(12000);} catch(e) {throw Error('voice_busy');}
+  try {return fn(PropertiesService.getUserProperties());}
+  finally {lock.releaseLock();}
+}
+function spinlabHlasObnovit() {
+  spinlabHlasZamek_(p=>{
+    if (p.getProperty(SL_HLAS+'key')) spinlabHlasUloz_(p);
+  });
+}
+function spinlabHlasSpoustece_() {
+  return ScriptApp.getProjectTriggers().filter(t=>t.getHandlerFunction()==='spinlabHlasObnovit');
+}
+function spinlabHlasZapnout() {
+  const key = spinlabHlasZamek_(p=>{
+    spinlabHlasUloz_(p);
+    const triggers=spinlabHlasSpoustece_();
+    if (!triggers.length) ScriptApp.newTrigger('spinlabHlasObnovit').timeBased().everyMinutes(5).create();
+    triggers.slice(1).forEach(t=>ScriptApp.deleteTrigger(t));
+    const k=p.getProperty(SL_HLAS+'key') || (Utilities.getUuid()+Utilities.getUuid()).replace(/-/g,'');
+    p.setProperty(SL_HLAS+'key',k);
+    return k;
+  });
+  const html=HtmlService.createHtmlOutput('<p>Klíč pouze pro čtení deníku. Zkopírujte ho do soukromé stránky SpinLab. Neposílejte ho do chatu.</p><input readonly style="width:97%" onclick="this.select()" value="'+key+'">').setHeight(145);
+  SpreadsheetApp.getUi().showModalDialog(html,'SpinLab · hlasové čtení');
+}
+function spinlabHlasVypnout() {
+  spinlabHlasZamek_(p=>{
+    p.deleteProperty(SL_HLAS+'key');
+    p.getKeys().filter(k=>k.startsWith(SL_HLAS)).forEach(k=>p.deleteProperty(k));
+    spinlabHlasSpoustece_().forEach(t=>ScriptApp.deleteTrigger(t));
+  });
+}
+function spinlabHlasOdpoved_(body) {
+  const fail=(error='voice_unavailable')=>jsonOut_({ok:false,error});
+  if (typeof body.voiceKey!=='string' || !/^[0-9a-f]{64}$/.test(body.voiceKey)) return fail();
+  let authenticated=false;
+  try {
+    const valid=p=>safeEqual_(body.voiceKey,p.getProperty(SL_HLAS+'key') || '');
+    if (!valid(PropertiesService.getUserProperties())) return fail();
+    authenticated=true;
+    const raw=spinlabHlasZamek_(p=>{
+      if (!valid(p)) return null;
+      const slot=p.getProperty(SL_HLAS+'active');
+      const prefix=SL_HLAS+slot, n=Number(p.getProperty(prefix+'N'));
+      if ((slot!=='a' && slot!=='b') || !Number.isInteger(n) || n<1 || n>25) return '';
+      let b64='';
+      for(let i=0;i<n;i++) {
+        const chunk=p.getProperty(prefix+i);
+        if(!chunk) return '';
+        b64+=chunk;
+      }
+      return b64;
+    });
+    if(raw===null) return fail();
+    if(!raw) return fail('voice_storage');
+    const blob=Utilities.newBlob(Utilities.base64Decode(raw),'application/x-gzip','data.json.gz');
+    return ContentService.createTextOutput(Utilities.ungzip(blob).getDataAsString('UTF-8')).setMimeType(ContentService.MimeType.JSON);
+  } catch(e) {
+    if(!authenticated) return fail();
+    return fail(e.message==='voice_busy'?'voice_busy':'voice_storage');
   }
 }

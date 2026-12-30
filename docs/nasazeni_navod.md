@@ -50,4 +50,6 @@ Zelený mikrofon otevře ChatGPT. Na Androidu v Chromu upřednostní nainstalova
 
 Pro čtení deníku je potřeba samostatně připojený doplněk SpinLab. Neodeslané místní změny nejdřív synchronizuj. Po dokončení synchronizace může obnova přehledu několik minut trvat. Návrhy z rozhovoru se do deníku samy neukládají.
 
-Pokud aktualizuješ pouze mobilní aplikaci, ponech běžící Apps Script, jeho nasazení a klíče beze změny. Soubor v tomto repozitáři je základní skript pro synchronizaci. Vlastní přídavek pro hlasové čtení vázaný na tabulku musí zůstat zachovaný.
+Pokud aktualizuješ pouze mobilní aplikaci, ponech běžící Apps Script, jeho nasazení a klíče beze změny. Při aktualizaci skriptu nejprve zálohuj aktuální verzi a zkontroluj případné vlastní změny. Úplný soubor `apps-script/Code.gs` už obsahuje hlasové čtení. **Nepřidávej druhou kopii SpinLabHlas.gs.** Pokud bylo rozšíření původně samostatné, v projektu smí zůstat jen jedna definice. Aktualizuj stávající nasazení na novou verzi se stejnou adresou.
+
+Pro první zapnutí obnov tabulku a jako vlastník zvol **SpinLab → Zapnout hlas a zobrazit klíč**. Klíč z dialogu v tabulce patří jen na soukromou stránku doplňku. Klíč pro synchronizaci telefonu je samostatný. Při opětovném zapnutí se stávající hlasový klíč zachová. Funkce `spinlabHlasVypnout` zruší hlasový klíč, spouštěč a uložený hlasový přehled.
