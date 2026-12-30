@@ -146,3 +146,18 @@ export function heroArt() {
 <circle cx="138" cy="164" r="16" fill="url(#ball)"/>
 <g transform="translate(270 195) rotate(34)"><path d="M-14 40L14 40 18 128Q0 135 -18 128Z" fill="#6f4532" transform="translate(5 4)"/><ellipse rx="64" ry="71" cx="4" cy="6" fill="#0c1a28"/><ellipse rx="64" ry="71" cx="2" cy="3" fill="#f3b77b"/><ellipse rx="64" ry="71" fill="url(#rub)"/><ellipse rx="64" ry="71" fill="url(#speck)"/><path d="M-19 46Q0 53 19 46L15 67 18 128Q0 133 -18 128L-15 67Z" fill="url(#wood)"/><path d="M-9 49Q0 52 9 49L7 65 10 129H-10L-7 65Z" fill="#17283c"/><path d="M0 51V129" stroke="#549990" stroke-width="4"/><circle cy="107" r="5" fill="#f6d79c"/></g></g></svg>`;
 }
+
+// Native navigation keeps the tap as a browser user gesture. Never include a
+// pairing hash, a training record or a token in the URL or in the referrer.
+export function chatGPTLink(style, platform = globalThis.navigator?.userAgent || '') {
+  const web = 'https://chatgpt.com/';
+  const android = /Android/i.test(platform) && /Chrome\//.test(platform);
+  const href = android
+    ? 'intent://chatgpt.com/#Intent;scheme=https;package=com.openai.chatgpt;S.browser_fallback_url=' + encodeURIComponent(web) + ';end'
+    : web;
+  const label = 'Otevřít ChatGPT';
+  const cls = style === 'icon' ? 'round green' : style === 'primary' ? 'btn primary full' : 'btn';
+  return '<a class="chatgpt ' + cls + '" href="' + href + '" rel="noopener noreferrer" referrerpolicy="no-referrer"' +
+    (android ? '' : ' target="_blank"') + ' aria-label="' + label + '" title="' + label + '">' +
+    icon('mic') + (style === 'icon' ? '' : label) + '</a>';
+}

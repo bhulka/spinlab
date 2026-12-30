@@ -1,9 +1,9 @@
 # SpinLab v2 · Tréninkový deník (stolní tenis)
 
-Offline-first progresivní webová aplikace (**PWA**) pro stolní tenis na vozíku s obousměrnou synchronizací do vlastní **Google Tabulky** na Google Disku a s podporou hlasového trenéra **Gemini**.
+Offline-first progresivní webová aplikace (**PWA**) pro stolní tenis na vozíku s obousměrnou synchronizací do vlastní **Google Tabulky** na Google Disku a s přímým odkazem na **ChatGPT**.
 
 - **Živá aplikace (GitHub Pages):** https://bhulka.github.io/spinlab/
-- **Soukromí dat:** Repozitář obsahuje pouze kód aplikace a šablonový katalog cvičení. Veškerá tréninková data a tajný klíč žijí výhradně ve tvém zařízení a v tvé soukromé Google Tabulce na Google Disku.
+- **Soukromí dat:** Repozitář obsahuje pouze kód aplikace a šablonový katalog cvičení. Odkaz na ChatGPT nepředává data ani klíče. Připojený doplněk může na vyžádání načíst údaje z deníku do konverzace.
 
 ## Klíčové funkce
 - **Offline provoz v hale (PWA):** instalace na plochu telefonu, stopky s počítadlem pokusů, interaktivní schémata výměn a ilustrace cvičení mimo stůl.
@@ -15,7 +15,7 @@ Offline-first progresivní webová aplikace (**PWA**) pro stolní tenis na vozí
 
 ## Dokumentace
 - [Návod k nasazení (Google Disk + Apps Script + telefon)](docs/nasazeni_navod.md)
-- [Instrukce pro hlasového trenéra Gemini v2](docs/instrukce_gemini_v2.md)
+- [Volitelné instrukce pro práci s tabulkou mimo aplikaci](docs/instrukce_gemini_v2.md)
 - [Testovací scénář: 20. prosince](docs/test_scenar_20_prosince.md)
 
 ## Testy

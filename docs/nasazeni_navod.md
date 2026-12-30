@@ -4,7 +4,7 @@
 
 1. **Nahraj sešit na Google Disk:**
    - Pokud chceš jet rovnou naostro bez dvojího nastavování, nahraj [SpinLab_v2_Ostry.xlsx](../sheets/SpinLab_v2_Ostry.xlsx) (nebo pro pískoviště s modelovou historií `SpinLab_v2_Pilot.xlsx`).
-   - Soubor na Google Disku otevři a zvol **Soubor → Uložit jako Tabulky Google** (důležité: Apps Script a Gemini vyžadují nativní formát Google Tabulek, nikoli surové `.xlsx`).
+   - Soubor na Google Disku otevři a zvol **Soubor → Uložit jako Tabulky Google** (důležité: Apps Script vyžaduje nativní formát Google Tabulek, nikoli surové `.xlsx`).
 2. **Vlož Apps Script:**
    - V Google Tabulce otevři **Rozšíření → Apps Script**.
    - Smaž výchozí obsah `Code.gs` a vlož celý obsah souboru `apps-script/Code.gs` (včetně `/** @OnlyCurrentDoc */` na prvním řádku — to omezí přístup Googlu pouze na tuto jedinou tabulku).
@@ -44,19 +44,10 @@
 
 ---
 
-## Část D: Aktivace hlasového trenéra přímo ve SpinLabu (doporučeno)
+## Část D – Rozhovor v ChatGPT
 
-Hlasový trenér přímo v aplikaci (tlačítko mikrofonu v horní liště) vždy dostává přesný profil, cíle, otevřené problémy, statistiky, katalog 41 cvičení i volná ID přímo ze SpinLabu — nevymýšlí si kódy ani historii.
+Zelený mikrofon otevře ChatGPT. Na Androidu v Chromu upřednostní nainstalovanou aplikaci, jinak je k dispozici web. V ChatGPT klepni na ikonu zvukových vln a požádej o načtení deníku přes doplněk SpinLab. Odkaz nezapíná mikrofon a nepřenáší obsah deníku ani přihlašovací údaje.
 
-1. **Získej bezplatný Gemini API klíč:**
-   - Otevři [Google AI Studio (API keys)](https://aistudio.google.com/apikey), přihlas se svým Google účtem a klikni na **Create API key**.
-2. **Ulož klíč bezpečně do Google Tabulky:**
-   - V Google Tabulce aktualizuj `apps-script/Code.gs` a v Apps Script editoru publikuj novou verzi (**Nasadit → Spravovat nasazení → tužka → Nová verze → Nasadit**).
-   - Obnov stránku Google Tabulky, klikni na horní menu **SpinLab → Nastavit Gemini API klíč (hlasový trenér)** a vlož svůj klíč.
-   - Při prvním volání z aplikace tě Apps Script může požádat o potvrzení jednoho nového oprávnění (`Připojení k externí službě` pro `generativelanguage.googleapis.com`); přístup k Google Disku/Tabulkám zůstává nadále přísně omezen jen na tuto jednu tabulku (`@OnlyCurrentDoc`).
-3. **Používání v aplikaci:**
-   - Klikni na ikonu **mikrofonu** v horní liště (nebo na **Hlasový trenér** na stránce Dnes).
-   - Stiskni **Nahrát hlas** (po domluvení znovu klepni pro odeslání — Gemini rozumí mluvené češtině včetně stolnětenisových pojmů), nebo použij **Diktovat** / textové pole.
-   - Každý navržený zápis nejdříve vidíš v náhledu a po kliknutí na **Převzít do SpinLabu** projde opatrnějším poloautomatem.
+Pro čtení deníku je potřeba samostatně připojený doplněk SpinLab. Neodeslané místní změny nejdřív synchronizuj. Po dokončení synchronizace může obnova přehledu několik minut trvat. Návrhy z rozhovoru se do deníku samy neukládají.
 
-> *(Alternativa bez API klíče: v Google Tabulce zůstává jako první list `Instrukce_Gemini`, takže při otevření tabulky v aplikaci Gemini stále funguje i zápis do `Nové_záznamy` a ruční synchronizace.)*
+Pokud aktualizuješ pouze mobilní aplikaci, ponech běžící Apps Script, jeho nasazení a klíče beze změny. Soubor v tomto repozitáři je základní skript pro synchronizaci. Vlastní přídavek pro hlasové čtení vázaný na tabulku musí zůstat zachovaný.

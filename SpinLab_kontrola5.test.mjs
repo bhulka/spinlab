@@ -132,16 +132,14 @@ function enter(u,rating=false){
   u.click('saveentry');
 }
 async function pilot(t){const a=simulate(t,createEmptyState(true));return [a,await ui(t,await pair())]}
+// Local review queue is still accessible from the manual TSV import.
+import { INBOX_HEADERS as columnsForPaste } from './js/reconcile.js';
 async function suggest(u,rows){
-  const f=globalThis.fetch;
-  globalThis.fetch=async (url,options)=>{
-    if(JSON.parse(options.body).action!=='coach')return f(url,options);
-    return {text:async()=>JSON.stringify({ok:true,reply:'Návrh',rows})};
-  };
-  u.click('coach');u.setValue('coach_input','Vyhodnoť trénink');await clickWait(u,'coachsend');
-  globalThis.fetch=f;assert.match(u.modal(),/coachapply/);await clickWait(u,'coachapply');
+  u.click('paste');
+  u.setValue('source',rows.map(r=>columnsForPaste.map(k=>r[k]??'').join('\t')).join('\n'));
+  await clickWait(u,'runpaste');
 }
-const coachFix={Akce:'Oprava',Typ:'Hodnocení',ID:'H0015',ID_vazby:'TR0008',Datum:'2026-12-20',Kód_tématu:'BH3',Situace:'Zápas',Známka:'2'};
+const localFix={Akce:'Oprava',Typ:'Hodnocení',ID:'H0015',ID_vazby:'TR0008',Datum:'2026-12-20',Kód_tématu:'BH3',Situace:'Zápas',Známka:'2'};
 const withOld=(v,name,fn)=>test(name,{skip:existsSync(new URL('Code_'+v+'.gs',import.meta.url))?false:'Chybí Code_'+v+'.gs'},t=>fn(t,src('Code_'+v+'.gs')));
 const change=(u,id,mins)=>{u.click('edit:'+id);u.input('lm',String(mins));u.click('saveentry');assert.equal(tr(u.read(),id)?.minutes,mins)};
 const lost=async t=>{
@@ -213,14 +211,14 @@ test('08 • Editace stejného záznamu během pomalého odesílání telefonu',
   u.click('sync');await started.promise;change(u,id,105);wait.resolve();await tick();a.before=null;
   await merge(u);await sync(u);assert.equal(countTr(a),7);assert.equal(+rt(a)[6],105);assert.equal(rg(a,'H0012')[1],'TR0007');
 });
-test('09 • Oprava od trenéra po dvou načteních nezměněných dat zůstane právě jednou a lze ji schválit',async t=>{
-  const a=simulate(t),u=await ui(t,await pair());await suggest(u,[coachFix]);
+test('09 • Oprava z importu po dvou načteních nezměněných dat zůstane právě jednou a lze ji schválit',async t=>{
+  const a=simulate(t),u=await ui(t,await pair());await suggest(u,[localFix]);
   u.click('close');await sync(u);await sync(u);assert.equal(u.read().sync.pendingReviews.length,1);
   await clickWait(u,'approve:0');await sync(u);assert.equal(+rg(a)[6],2);assert.equal(+rg(a,'H0014')[6],4);
   assert.equal(u.read().sync.pendingReviews.length,0);
 });
-test('10 • Při ruční změně známky nesmí stará karta místního trenéra přepsat změnu bez nového náhledu',async t=>{
-  const a=simulate(t),u=await ui(t,await pair());await suggest(u,[coachFix]);u.click('close');
+test('10 • Při ruční změně známky nesmí stará karta importu přepsat změnu bez nového náhledu',async t=>{
+  const a=simulate(t),u=await ui(t,await pair());await suggest(u,[localFix]);u.click('close');
   rg(a)[6]=5;await sync(u);assert.equal(grade(u.read()),5);
   const review=u.read().sync.pendingReviews.find(x=>x.id==='H0015');
   assert.ok(review,'Návrh musí zůstat k posouzení.');
@@ -282,8 +280,8 @@ test('16 • Nový trénink při pomalém schvalování opravy ze sešitu musí 
   const x=await pair(),day=x.trainings.filter(z=>z.date==='2026-12-22');assert.equal(day.length,1);assert.equal(day[0].minutes,60);
   assert.equal(x.ratings.find(h=>h.trainingId===day[0].id)?.grade,4);assert.equal(grade(x),2);
 });
-test('17 • Po synchronizaci s nerozhodnutým trenérem lze nezávisle schválit opravu ze sešitu',async t=>{
-  const a=simulate(t),u=await ui(t,await pair());await suggest(u,[coachFix]);u.click('close');a.inbox.push(queueFix2());await sync(u);
+test('17 • Po synchronizaci s nerozhodnutou místní opravou lze nezávisle schválit opravu ze sešitu',async t=>{
+  const a=simulate(t),u=await ui(t,await pair());await suggest(u,[localFix]);u.click('close');a.inbox.push(queueFix2());await sync(u);
   const revs=u.read().sync.pendingReviews;assert.equal(revs.length,2);
   const target=revs.findIndex(x=>x.id==='H0014');assert.ok(target>=0);await clickWait(u,'approve:'+target);await sync(u);
   assert.equal(+rg(a,'H0014')[6],5);assert.equal(+rg(a)[6],3);assert.equal(u.read().sync.pendingReviews.length,1);

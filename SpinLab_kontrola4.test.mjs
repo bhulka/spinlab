@@ -269,29 +269,27 @@ test('15 • Ruční změna v cílovém řádku druhé opravy během rozhodován
   assert.equal(+rg(a,'H0014')[6],1,'Původní náhled 4 → 5 přepsal novou ruční hodnotu 1.');
 });
 // Hlasová odpověď je předem daná. Testujeme tok dat od návrhu k zápisu. Žádné skutečné audio ani API.
+// Local review queue is still accessible from the manual TSV import.
+import { INBOX_HEADERS as columnsForPaste } from './js/reconcile.js';
 async function suggest(u,rows){
-  const f=globalThis.fetch;
-  globalThis.fetch=async (url,options)=>{
-    if(JSON.parse(options.body).action!=='coach')return f(url,options);
-    return {text:async()=>JSON.stringify({ok:true,reply:'Návrh',rows})};
-  };
-  u.click('coach');u.setValue('coach_input','Vyhodnoť trénink');await clickWait(u,'coachsend');
-  globalThis.fetch=f;assert.match(u.modal(),/coachapply/);await clickWait(u,'coachapply');
+  u.click('paste');
+  u.setValue('source',rows.map(r=>columnsForPaste.map(k=>r[k]??'').join('\t')).join('\n'));
+  await clickWait(u,'runpaste');
 }
-const coachFix={Akce:'Oprava',Typ:'Hodnocení',ID:'H0015',ID_vazby:'TR0008',Datum:'2026-12-20',Kód_tématu:'BH3',Situace:'Zápas',Známka:'2'};
-test('16 • Návrh trenéra potvrzený před další synchronizací se uloží k zápasu, cvičení zůstane beze změny',async t=>{
-  const a=simulate(t),u=await ui(t,await pair());await suggest(u,[coachFix]);
+const localFix={Akce:'Oprava',Typ:'Hodnocení',ID:'H0015',ID_vazby:'TR0008',Datum:'2026-12-20',Kód_tématu:'BH3',Situace:'Zápas',Známka:'2'};
+test('16 • Importovaný návrh potvrzený před další synchronizací se uloží k zápasu, cvičení zůstane beze změny',async t=>{
+  const a=simulate(t),u=await ui(t,await pair());await suggest(u,[localFix]);
   assert.equal(grade(u.read()),3);assert.equal(u.read().sync.pendingReviews.length,1);
   await clickWait(u,'approve:0');await sync(u);
   assert.deepEqual([+rg(a)[6],+rg(a,'H0014')[6],a.inbox.length-1],[2,4,0]);
 });
-test('17 • Nerozhodnutá místní oprava z hlasového trenéra musí přežít načtení sešitu',async t=>{
-  const a=simulate(t),u=await ui(t,await pair());await suggest(u,[coachFix]);
+test('17 • Nerozhodnutá místní oprava z importu musí přežít načtení sešitu',async t=>{
+  const a=simulate(t),u=await ui(t,await pair());await suggest(u,[localFix]);
   assert.equal(u.read().sync.pendingReviews[0].id,'H0015');u.click('close');await sync(u);
   assert.equal(+rg(a)[6],3);
   assert.ok(u.read().sync.pendingReviews.some(x=>x.id==='H0015'),'Nerozhodnutý návrh zmizel po načtení prázdné vzdálené fronty.');
 });
-test('18 • Bezchybná dávka trenéra z aplikace se po přenosu objeví jen jednou',async t=>{
+test('18 • Bezchybná dávka z importu se po přenosu objeví jen jednou',async t=>{
   const [a,u]=await pilot(t);
   const rows=matrix(dec).slice(0,3).map(r=>Object.fromEntries(a.inbox[0].map((key,i)=>[key,r[i]||''])));
   await suggest(u,rows);await sync(u);await sync(u);
@@ -317,7 +315,7 @@ test('20 • Dva různé místní tréninky před připojením. Po dalším Sync
     [['Dopoledne',60,'BH3'],['Odpoledne',90,'FH3']]);
 });
 
-import { coachRowsToInboxFormat } from './js/coach.js';
+import { coachRowsToInboxFormat } from './tests/legacy-rows.mjs';
 // Regrese nejnovější úpravy 2579ff1. Posíláme výsledek ze skutečného Code.gs do zpracování v telefonu.
 function fromCoach(a,s,rows){
   const cleaned=a.ctx.sanitizeCoachRows_(rows);

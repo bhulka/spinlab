@@ -49,8 +49,6 @@ export function createEmptyState(withPilot = false) {
       localCleared: false,
       restoreMode: '',
       pilotLocalOnly: false,
-      coachEnabled: false,
-      coachModel: '',
       serverCapabilities: null,
       currentHashes: null,
       pendingBatchOpId: '',
@@ -114,6 +112,8 @@ export function normalizeState(s) {
     marks: Array.isArray(s.marks) ? s.marks : [],
     sync: { ...fresh.sync, ...(s.sync || {}) },
   };
+  delete out.sync.coachEnabled;
+  delete out.sync.coachModel;
   if (!Array.isArray(out.sync.pendingReviews)) out.sync.pendingReviews = [];
   if (!Array.isArray(out.sync.lastAutoSummary)) out.sync.lastAutoSummary = [];
   return out;
@@ -234,8 +234,6 @@ export function restoreBackupState(parsed, currentSync = {}) {
     sheetName: currentSync.sheetName || restored.sync.sheetName || '',
     sheetId: currentSync.sheetId || restored.sync.sheetId || '',
     sheetHash: currentSync.sheetHash || '',
-    coachEnabled: Boolean(currentSync.coachEnabled),
-    coachModel: currentSync.coachModel || '',
     revision: currentSync.revision || 0,
     baseSnapshot: null,
     localCleared: !sameSheet,

@@ -126,16 +126,6 @@ function enter(u,rating=false){
   u.click('saveentry');
 }
 async function pilot(t){const a=simulate(t,createEmptyState(true));return [a,await ui(t,await pair())]}
-async function suggest(u,rows){
-  const f=globalThis.fetch;
-  globalThis.fetch=async (url,options)=>{
-    if(JSON.parse(options.body).action!=='coach')return f(url,options);
-    return {text:async()=>JSON.stringify({ok:true,reply:'Návrh',rows})};
-  };
-  u.click('coach');u.setValue('coach_input','Vyhodnoť trénink');await clickWait(u,'coachsend');
-  globalThis.fetch=f;assert.match(u.modal(),/coachapply/);await clickWait(u,'coachapply');
-}
-const coachFix={Akce:'Oprava',Typ:'Hodnocení',ID:'H0015',ID_vazby:'TR0008',Datum:'2026-12-20',Kód_tématu:'BH3',Situace:'Zápas',Známka:'2'};
 const withOld=(v,name,fn)=>test(name,{skip:existsSync(new URL('Code_'+v+'.gs',import.meta.url))?false:'Chybí Code_'+v+'.gs'},t=>fn(t,src('Code_'+v+'.gs')));
 const change=(u,id,mins)=>{u.click('edit:'+id);u.input('lm',String(mins));u.click('saveentry');assert.equal(tr(u.read(),id)?.minutes,mins)};
 const lost=async t=>{
@@ -229,4 +219,3 @@ test('6.06 • Výpadek před zápisem hodnocení po dokončeném zápisu tréni
   const x=await pair();
   assert.deepEqual(x.ratings.filter(h=>h.trainingId==='TR0007').map(h=>[h.topicCode,h.grade]),[['FH3',3]]);
 });
-

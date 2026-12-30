@@ -1,15 +1,8 @@
 import { BASE_PLANS } from './default-data.js';
-import {
-  computeMergedVolnaId,
-  isAudioRecordingSupported,
-  isSpeechRecognitionSupported,
-  isSpeechSynthesisSupported,
-  previewCoachProposal,
-} from './coach.js';
 import { getMoves, renderGraphic } from './diagrams.js';
 import { isSyncConfigured } from './sync.js';
 import { formatBlockTime, getBlockById, getPlanById, getTopicByCode, getTopicName, itemRow, planDuration } from './ui-views.js';
-import { GRADES, PARTS_OF_DAY, PROBLEM_STATUSES, btn, chip, displayId, esc, fmt, hint, ib, icon, options, pretty, tag } from './utils.js';
+import { GRADES, PARTS_OF_DAY, PROBLEM_STATUSES, btn, chatGPTLink, chip, displayId, esc, fmt, hint, ib, icon, options, pretty, tag } from './utils.js';
 
 export function renderPlanModal(S, id) {
   const p = getPlanById(S, id);
@@ -353,7 +346,7 @@ export function renderReviewsModal(S) {
   const list = S.sync.pendingReviews || [];
   if (!list.length) {
     return {
-      title: 'Kontrola zápisů z Gemini',
+      title: 'Kontrola zápisů',
       body: hint('Všechny zápisy z listu Nové_záznamy jsou zpracované.', 'accent'),
       foot: btn('close', 'Zavřít', 'btn primary'),
     };
@@ -364,7 +357,7 @@ export function renderReviewsModal(S) {
       .map(o => o.id)
   );
   return {
-    title: `Ke kontrole z Gemini (${list.length})`,
+    title: `Ke kontrole (${list.length})`,
     body: `<p class="sm">Opatrnější poloautomat zastavil změny přepisující uložené hodnoty, pokusy o uzavření problému nebo nejasnosti. Každou položku schval nebo zamítni.</p>
       ${list.map((rev, idx) => {
         const waitingForParent = Boolean(rev.blockedByParent && pendingNewParentIds.has(rev.blockedByParent));
@@ -403,7 +396,7 @@ export function renderReviewsModal(S) {
 
 export function renderPasteModal() {
   return {
-    title: 'Zápis z Gemini (TSV / Test 20. 12.)',
+    title: 'Import zápisů z tabulky (TSV)',
     body: `<p>Můžeš vložit zkopírované řádky <b>A–S</b> z listu <b>Nové_záznamy</b> (sešit v2) nebo rovnou otestovat vestavěný scénář ze <b>20. prosince</b> (opatrnější poloautomat).</p>
       <div class="chips">
         ${btn('sample1', 'Test 20. 12. (1): Dva tréninky + problém', 'mini', 'note')}
@@ -433,7 +426,7 @@ export function renderGoalEditorModal(goal, isNew) {
 export function renderProfileEditorModal(profile) {
   return {
     title: 'Upravit herní profil',
-    body: `<p class="sm">Změny v herním profilu se po synchronizaci propíšou do listu <b>Profil</b>, odkud je čte hlasový trenér Gemini.</p>
+    body: `<p class="sm">Změny v herním profilu se po synchronizaci propíšou do listu <b>Profil</b>.</p>
       <div class="stack">${profile.map((item, i) => `<div class="card pad stack smallspace">
         <div class="between">
           <strong>${esc(item.label || item.key || `Položka ${i + 1}`)}</strong>
@@ -478,12 +471,9 @@ export function renderSettingsModal(S) {
         </div>` : ''}
       </div>
       <div class="stack smallspace split">
-        <div class="between">
-          <h3>Hlasový trenér v aplikaci</h3>
-          ${S.sync.coachEnabled ? tag(S.sync.coachModel || 'Aktivní', '') : tag('Klíč v Tabulce', 'muted')}
-        </div>
-        <p class="sm">Hlasový trenér využívá tvůj osobní Gemini API klíč uložený bezpečně v Google Tabulce (<b>menu SpinLab → Nastavit Gemini API klíč</b>). Nikdy se neposílá na GitHub ani neukládá v prohlížeči.</p>
-        ${btn('coach', 'Otevřít hlasového trenéra', 'btn', 'mic')}
+        <h3>Rozhovor v ChatGPT</h3>
+        <p class="sm">Po otevření ChatGPT klepni na vlnky a řekni „Použij doplněk SpinLab a načti můj deník.“ Mikrofon používá až ChatGPT.</p>
+        ${chatGPTLink()}
       </div>
       <div class="stack smallspace split">
         <div class="between"><h3>Herní profil</h3>${btn('editprofile', 'Upravit profil', 'mini', 'edit')}</div>
@@ -501,113 +491,7 @@ export function renderSettingsModal(S) {
         </div>
         <p class="meta">Vyčištění lokální kopie nemaže historii v Google Tabulce (při další synchronizaci se sloučí bez ztráty dat).</p>
       </div>
-      <div class="meta">SpinLab PWA · verze 2.4 (řádková synchronizace + hlasový trenér)</div>`,
+      <div class="meta">SpinLab PWA · verze 2.5 · ChatGPT</div>`,
     foot: btn('close', 'Zavřít'),
-  };
-}
-
-export function renderCoachModal(S, coach) {
-  const configured = isSyncConfigured(S);
-  const openProbs = S.problems.filter(p => p.status !== 'Vyřešený').length;
-  const activeBlocks = S.blocks.filter(b => b.active !== false).length;
-  const volna = computeMergedVolnaId(S);
-  const canRec = isAudioRecordingSupported();
-  const canDict = isSpeechRecognitionSupported();
-  const canSpeak = isSpeechSynthesisSupported();
-
-  let proposalHtml = '';
-  if (coach.pendingRows && coach.pendingRows.length) {
-    const preview = previewCoachProposal(S, coach.pendingRows);
-    proposalHtml = `<div class="card pad stack smallspace" style="border-color:var(--accent)">
-      <div class="between wraprow">
-        <strong>Navržený zápis od trenéra (${coach.pendingRows.length})</strong>
-        ${tag('Poloautomat', preview.needsReview.length ? 'amber' : '')}
-      </div>
-      ${preview.autoAccepted.length ? `<div class="stack tiny">
-        <div class="meta">Čisté záznamy k okamžitému převzetí (${preview.autoAccepted.length}):</div>
-        ${preview.autoAccepted.map(a => `<div class="note accent" style="padding:8px 11px;font-size:.88rem">${esc(a.summary)}</div>`).join('')}
-      </div>` : ''}
-      ${preview.needsReview.length ? `<div class="stack tiny">
-        <div class="meta">Zastaví se ke kontrole (${preview.needsReview.length}):</div>
-        ${preview.needsReview.map(r => `<div class="note warn" style="padding:8px 11px;font-size:.88rem"><b>${esc(r.title)}</b>${esc((r.reasons || []).join(' '))}</div>`).join('')}
-      </div>` : ''}
-      <div class="between wraprow">
-        ${btn('coachdiscard', 'Zahodit návrh', 'btn danger', 'close')}
-        ${btn('coachapply', 'Převzít do SpinLabu', 'btn primary', 'check')}
-      </div>
-    </div>`;
-  }
-
-  const starters = [
-    ['Navrhni příští trénink', 'Navrhni příští trénink podle mých cílů, statistik a otevřených problémů.'],
-    ['Zapiš dnešní trénink', 'Chci zapsat dnešní trénink.'],
-    ['Problémy a statistiky', 'Shrň moje otevřené problémy a nejslabší témata podle statistik.'],
-    ['Oprav hodnocení', 'Chci dodatečně upravit hodnocení z posledního tréninku.'],
-  ];
-
-  const threadHtml = coach.messages.length
-    ? `<div class="coach-thread" id="coachThread">${coach.messages.map((m, idx) => `
-        <div class="coach-msg ${m.role === 'user' ? 'user' : 'model'}">
-          ${m.audioLabel ? `<div class="meta" style="margin-bottom:3px">${icon('mic')} ${esc(m.audioLabel)}</div>` : ''}
-          <div class="break">${esc(m.text)}</div>
-          ${m.followUpQuestion ? `<div class="coach-q">${esc(m.followUpQuestion)}</div>` : ''}
-          ${m.role === 'model' && canSpeak ? `<div style="margin-top:6px">${btn(`coachspeak:${idx}`, 'Přečíst', 'link', 'speaker')}</div>` : ''}
-        </div>`).join('')}
-        ${coach.busy ? `<div class="coach-msg model"><span class="meta">Trenér pročítá tvůj profil, problémy a 41 cvičení…</span></div>` : ''}
-      </div>`
-    : `<div class="stack smallspace">
-        <p class="sm">Trenér vždy dostane tvůj přesný profil, otevřené problémy, statistiky i katalog cvičení přímo z aplikace — nevymýšlí si kódy ani historii. Zápisy vždy projdou opatrnějším poloautomatem.</p>
-        <div class="chips">${starters.map(([label, prompt]) => btn(`coachquick:${prompt}`, esc(label), 'chip')).join('')}</div>
-      </div>`;
-
-  const recClock = `${Math.floor(coach.recSeconds / 60)}:${String(coach.recSeconds % 60).padStart(2, '0')}`;
-  const recBannerHtml = coach.recording
-    ? `<div class="rec-banner">
-        <div class="between">
-          <strong class="rec-status"><span class="recdot"></span>Nahrávám hlas · <span id="recClock">${recClock}</span></strong>
-          <span class="meta">Tlačítko nedrž — jen mluv</span>
-        </div>
-        <div class="vumeter" aria-label="Hlasitost mikrofonu"><span id="recLevel" style="width:${coach.recLevel || 4}%"></span></div>
-        <div class="meta" id="recHint">${coach.heardVoice ? 'Mikrofon tě slyší. Až domluvíš, klepni na „Domluvil jsem — odeslat“.' : 'Mluv normálně nahlas — ukazatel výše se rozhýbe podle tvého hlasu.'}</div>
-      </div>`
-    : coach.recStarting
-      ? `<div class="note amber">Připojuji mikrofon… (pokud prohlížeč zobrazí dotaz, klikni na Povolit).</div>`
-      : '';
-
-  return {
-    title: 'Hlasový trenér',
-    body: `<div class="chips">
-        ${tag(`${activeBlocks} cvičení`, 'muted')}
-        ${tag(`${openProbs} aktivní problémy`, openProbs ? 'orange' : 'muted')}
-        ${tag(`Další ID: ${volna.TR}`, 'lav')}
-        ${S.sync.coachModel ? tag(S.sync.coachModel, 'muted') : ''}
-      </div>
-      ${!configured ? hint('<b>Připoj nejdřív Google Tabulku</b>Hlasový trenér volá Gemini bezpečně přes tvůj Apps Script v Tabulce. Otevři Nastavení a ulož URL a tajný klíč.', 'warn') + btn('settings', 'Otevřít Nastavení', 'btn primary', 'gear') : ''}
-      ${coach.missingKey ? hint('<b>Chybí Gemini API klíč v Tabulce</b>1) Vygeneruj si bezplatný klíč na <code>aistudio.google.com/apikey</code> (stačí prázdný projekt).<br>2) Otevři svou Google Tabulku → menu <b>SpinLab → Nastavit Gemini API klíč</b> a klíč vlož.<br>3) Vrať se sem a zkus to znovu.', 'amber') : ''}
-      ${coach.lastError && !coach.missingKey ? `<div class="note warn stack smallspace">
-        <div><b>Nepodařilo se spojit s trenérem</b>${esc(coach.lastError)}</div>
-        ${coach.lastFailedRequest ? btn('coachretry', 'Zkusit odeslat znovu', 'btn primary', 'reload', coach.busy ? 'disabled' : '') : ''}
-      </div>` : ''}
-      ${threadHtml}
-      ${proposalHtml}
-      ${configured ? `<div class="stack smallspace split">
-        ${recBannerHtml}
-        ${!coach.recording ? `<textarea id="coach_input" rows="2" placeholder="Nebo sem napiš zprávu klávesnicí…" ${coach.busy ? 'disabled' : ''}>${esc(coach.draft || '')}</textarea>` : ''}
-        <div class="coach-bar">
-          ${canRec ? btn(
-            'coachrec',
-            coach.recording ? 'Domluvil jsem — odeslat' : coach.recStarting ? 'Připojuji mikrofon…' : 'Začít mluvit (klepni)',
-            coach.recording ? 'btn rec-active' : 'btn primary',
-            coach.recording ? 'check' : 'mic',
-            (coach.busy || coach.recStarting) ? 'disabled' : ''
-          ) : ''}
-          ${coach.recording ? btn('coachrecancel', 'Zrušit', 'btn danger', 'close') : ''}
-          ${!coach.recording && !coach.recStarting ? btn('coachsend', coach.busy ? 'Odesílám…' : 'Odeslat text', canRec ? 'btn' : 'btn primary', 'send', coach.busy ? 'disabled' : '') : ''}
-        </div>
-        <div class="meta">Hlas se nikam neukládá — odešle se jen na přepis do Gemini a hned zahodí.</div>
-      </div>` : ''}`,
-    foot: (canSpeak ? btn('coachvoice', coach.speakReplies ? 'Číst odpovědi: Zap' : 'Číst odpovědi: Vyp', 'btn', 'speaker') : '') +
-      (coach.messages.length ? btn('coachclear', 'Nový rozhovor', 'btn', 'reload') : '') +
-      btn('close', 'Zavřít'),
   };
 }

@@ -1,7 +1,7 @@
 {
   "name": "SpinLab · Tréninkový deník",
   "short_name": "SpinLab",
-  "description": "Osobní tréninková aplikace pro stolní tenis na vozíku s napojením na Google Tabulky a hlasového trenéra Gemini.",
+  "description": "Osobní tréninková aplikace pro stolní tenis na vozíku se synchronizací do Google Tabulek a odkazem na ChatGPT.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

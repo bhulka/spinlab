@@ -3,14 +3,13 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import {
-  askCoach,
   buildCoachContext,
   coachRowsToInboxFormat,
   computeMergedVolnaId,
   previewCoachProposal,
-} from '../js/coach.js';
+} from './legacy-rows.mjs';
 import { createEmptyState, stateToSheetPayload } from '../js/state.js';
-import { parseTsvInbox, reconcileInbox } from '../js/reconcile.js';
+import { INBOX_HEADERS, parseTsvInbox, reconcileInbox } from '../js/reconcile.js';
 import { SAMPLE_DEC20_STEP1_TSV as dec } from '../js/default-data.js';
 
 const src = p => readFileSync(new URL(p, import.meta.url), 'utf8');
@@ -99,7 +98,7 @@ function simulateCoachServer(t, { initial = ready(), apiKey = 'AIzaTestSecretKey
   return api;
 }
 
-async function ui(t, initial = createEmptyState()) {
+async function ui(t, initial = createEmptyState(), userAgent = "") {
   const handlers = {};
   const elements = {};
   const store = new Map([['spinlab_v2_state', JSON.stringify(initial)]]);
@@ -108,7 +107,7 @@ async function ui(t, initial = createEmptyState()) {
     showModal() { this.open = true; }, close() { this.open = false; }, querySelector() { return null; }, append() {}, addEventListener() {},
   };
   const globals = {
-    navigator: { onLine: false },
+    navigator: { onLine: false, userAgent },
     document: {
       documentElement: dom('doc'),
       body: dom('body'),
@@ -128,7 +127,8 @@ async function ui(t, initial = createEmptyState()) {
   await import('../js/app.js?coach_scenario=' + encodeURIComponent(t.name));
   return {
     click: a => handlers.click({ target: { closest: () => ({ dataset: { a } }) } }),
-    input: (id, value, dataset = {}) => handlers.input({ target: { id, value, dataset } }),
+    fill: (id, value) => { dom(id).value=value; },
+    home: () => dom("root").innerHTML,
     read: () => JSON.parse(store.get('spinlab_v2_state')),
     modal: () => dom('modal').innerHTML,
     bar: () => dom('bar').innerHTML,
@@ -136,7 +136,16 @@ async function ui(t, initial = createEmptyState()) {
   };
 }
 
-const tick = () => new Promise(r => setImmediate(r));
+// Exercise the separate spreadsheet service locally, without a client in the PWA.
+async function askCoach(state, options) {
+  assert.equal(state.sync.url, 'https://test.invalid/');
+  const res = await fetch(state.sync.url, {body:JSON.stringify({
+    ...options, action:'coach', token:state.sync.token, context:buildCoachContext(state)
+  })});
+  const body = JSON.parse(await res.text());
+  if (!body.ok) throw Object.assign(new Error(body.error), {coachMissingKey:body.coachMissingKey});
+  return body;
+}
 
 test('buildCoachContext grounds coach with exact profile, active problems, stats, 27 topics, 41 blocks, and next IDs', () => {
   const s = ready();
@@ -275,34 +284,92 @@ test('Code.gs coach endpoint automatically retries 503 overload and falls back t
   assert.ok(calls >= 4, 'Should retry primary model, query live models, and succeed on fallback');
 });
 
-test('UI voice coach flow opens dialog, previews proposed rows, and routes guarded edits to poloautomat', async t => {
-  simulateCoachServer(t, {
-    geminiReply: {
-      transcript: '',
-      reply: 'Připravil jsem nový večerní trénink TR0009 a opravu H0015 na 2.',
-      followUpQuestion: '',
-      rows: [
+test('Ruční import přidá trénink a opravu uložené známky nechá ke kontrole', async t => {
+  const rows = [
         { Akce: 'Nový', Typ: 'Trénink', ID: 'TR0009', Datum: '2026-12-28', Část_dne: 'Večer', Minuty: '75', Zápasy: 'Ano', Poznámka: 'Večerní blok' },
         { Akce: 'Oprava', Typ: 'Hodnocení', ID: 'H0015', ID_vazby: 'TR0008', Datum: '2026-12-20', Kód_tématu: 'BH3', Situace: 'Zápas', Známka: '2', Poznámka: 'Úprava na 2' },
-      ],
-    },
-  });
-  const s = online(ready());
-  const u = await ui(t, s);
-  assert.match(u.bar(), /data-a="coach"/);
-  u.click('coach');
-  assert.match(u.modal(), /Hlasový trenér/);
-  u.input('coach_input', 'Zapiš 75 min večer a oprav H0015 na 2');
-  u.click('coachsend');
-  await tick();
-  assert.match(u.modal(), /Navržený zápis od trenéra \(2\)/);
-  assert.match(u.modal(), /TR0009/);
-  assert.match(u.modal(), /H0015/);
-
-  u.click('coachapply');
+      ];
+  const u = await ui(t,online(ready()));
+  u.click('paste');
+  u.fill('source',rows.map(r=>INBOX_HEADERS.map(k=>r[k]??'').join('\t')).join('\n'));
+  u.click('runpaste');
   const after = u.read();
   assert.ok(after.trainings.some(x => x.id === 'TR0009' && x.minutes === 75));
-  assert.equal(after.ratings.find(x => x.id === 'H0015').grade, 3, 'Guarded grade overwrite must wait in poloautomat');
+  assert.equal(after.ratings.find(x => x.id === 'H0015').grade, 3);
   assert.equal(after.sync.pendingReviews.length, 1);
-  assert.match(u.modal(), /Ke kontrole z Gemini/);
+  assert.match(u.modal(), /Ke kontrole/);
+});
+const androidUA = 'Mozilla/5.0 (Linux; Android 13; SM-G780G) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36';
+const intent = 'intent://chatgpt.com/#Intent;scheme=https;package=com.openai.chatgpt;S.browser_fallback_url=https%3A%2F%2Fchatgpt.com%2F;end';
+
+function verifyLink(html,expected) {
+  const links = html.match(/<a class="chatgpt [^>]+>/g) ?? [];
+  assert.equal(links.length,1);
+  assert.equal(links[0].match(/href="([^"]+)"/)[1],expected);
+  assert.match(links[0],/referrerpolicy="no-referrer"/);
+  assert.match(links[0],/aria-label="Otevřít ChatGPT"/);
+  assert.doesNotMatch(links[0],/data-a=|onclick|token|mock|SECRET/i);
+  assert.doesNotMatch(html,/data-a="coach|coach_input|Gemini|aistudio/i);
+}
+
+test('Android – mikrofon, domovská stránka i nastavení míří jen do ChatGPT', async t=>{
+  const state=online(ready());
+  Object.assign(state.sync,{coachEnabled:true, coachModel:'Gemini',token:'SECRET',dirty:true});
+  const u=await ui(t,state,androidUA);
+  verifyLink(u.bar(),intent);
+  verifyLink(u.home(),intent);
+  assert.match(u.bar(),/round green/);
+  assert.match(u.home(),/neodeslané změny/);
+  u.click('settings');
+  verifyLink(u.modal(),intent);
+  assert.match(u.modal(),/vlnky/);
+  assert.equal(u.read().sync.token,'SECRET');
+  assert.equal('coachEnabled' in u.read().sync,false);
+  assert.equal('coachModel' in u.read().sync,false);
+});
+test('Bez tabulky zůstává ChatGPT přístupný a popis respektuje místní režim',async t=>{
+  const u=await ui(t,createEmptyState(),androidUA);
+  verifyLink(u.bar(),intent);
+  verifyLink(u.home(),intent);
+  assert.match(u.home(),/jen v tomto zařízení/);
+  assert.match(u.home(),/Připojit Google Tabulku/);
+});
+test('Mimo Android odkaz otevře web ChatGPT bezpečně v nové kartě',async t=>{
+  const u=await ui(t,ready(),'Firefox/130');
+  verifyLink(u.bar(),'https://chatgpt.com/');
+  verifyLink(u.home(),'https://chatgpt.com/');
+  assert.match(u.bar(),/target="_blank"/);
+  assert.match(u.bar(),/rel="noopener noreferrer"/);
+});
+test('Zastaralé akce nedokážou otevřít trenéra, poslat požadavek či měnit deník',async t=>{
+  const calls=t.mock.method(globalThis,'fetch',async()=>{throw Error('Network disabled')});
+  const media=t.mock.fn();
+  const u=await ui(t,online(ready()),androidUA);
+  navigator.mediaDevices={getUserMedia:media};
+  const before=u.read();
+  for(const a of ['coach','coachquick:test','coachsend','coachrec','coachdict','coachapply','coachretry','coachvoice','coachspeak:0','coachclear']) u.click(a);
+  assert.equal(u.modal(),'');
+  assert.equal(calls.mock.callCount(),0);
+  assert.equal(media.mock.callCount(),0);
+  assert.deepEqual(u.read(),before);
+});
+test('Distribuce PWA neobsahuje záznam hlasu, službu trenéra ani starý offline modul',()=>{
+  const shell=src('../sw.js');
+  assert.doesNotMatch(shell,/coach\.js|spinlab-v2-cache-12/);
+  assert.doesNotMatch(src('../manifest.webmanifest'),/Gemini/);
+  const files=Array.from(shell.matchAll(/'\.\/(js\/[^']+\.js)'/g),m=>m[1]);
+  assert.ok(files.includes('js/app.js'));
+  for(const path of files) assert.doesNotMatch(src('../'+path),/getUserMedia|MediaRecorder|SpeechRecognition|askCoach|action:\s*['"]coach['"]|generativelanguage\.googleapis|coach\.js|renderCoachModal/);
+});
+test('Dříve uložený návrh přežije otevření nové verze a čeká na schválení',async t=>{
+  const state=online(ready());
+  const rows=coachRowsToInboxFormat([{Akce:'Oprava',Typ:'Hodnocení',ID:'H0015',ID_vazby:'TR0008',Datum:'2026-12-20',Kód_tématu:'BH3',Situace:'Zápas',Známka:'2'}]);
+  state.sync.pendingReviews=reconcileInbox(state,rows).needsReview;
+  assert.equal(state.sync.pendingReviews.length,1);
+  const u=await ui(t,state,androidUA);
+  u.click('reviews');
+  assert.match(u.modal(),/H0015/);
+  assert.equal(u.read().sync.pendingReviews.length,1);
+  assert.equal(u.read().ratings.find(x=>x.id==='H0015').grade,3);
+  assert.doesNotMatch(u.modal(),/Gemini/);
 });

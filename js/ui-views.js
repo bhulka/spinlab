@@ -1,7 +1,7 @@
 import { BASE_PLANS, SHORT_PLAN_NAMES } from './default-data.js';
 import { renderCourtSvg } from './diagrams.js';
 import { isSyncConfigured } from './sync.js';
-import { btn, chip, day, displayId, esc, fmt, heroArt, hint, ib, icon, normalize, options, pretty, tag } from './utils.js';
+import { btn, chatGPTLink, chip, day, displayId, esc, fmt, heroArt, hint, ib, icon, normalize, options, pretty, tag } from './utils.js';
 
 export const DRILL_ALIASES = {
   PR1: 'Z trávy na bekhend',
@@ -212,13 +212,13 @@ export function renderHome(S, ui) {
     </div>
     ${pendingCount ? `<div class="card pad stack" style="margin-bottom:18px;border-color:var(--warn)">
       <div class="between wraprow">
-        <div class="row"><span class="tile orange">${icon('alert')}</span><div><h3>Zápisy z Gemini čekají na kontrolu (${pendingCount})</h3><p class="sm">Opatrnější poloautomat zastavil opravy uložených hodnot, uzavření problému nebo nejasnosti.</p></div></div>
+        <div class="row"><span class="tile orange">${icon('alert')}</span><div><h3>Zápisy čekají na kontrolu (${pendingCount})</h3><p class="sm">Opatrnější poloautomat zastavil opravy uložených hodnot, uzavření problému nebo nejasnosti.</p></div></div>
         ${btn('reviews', 'Zkontrolovat nyní', 'btn primary', 'check')}
       </div>
     </div>` : ''}
     ${autoSummary.length ? `<div class="note accent" style="margin-bottom:18px">
       <div class="between wraprow">
-        <div><b>Automaticky převzato z Gemini (${autoSummary.length})</b>${autoSummary.map(a => esc(a.summary)).join(' · ')}</div>
+        <div><b>Automaticky převzato (${autoSummary.length})</b>${autoSummary.map(a => esc(a.summary)).join(' · ')}</div>
         ${btn('clearauto', 'Skrýt', 'link')}
       </div>
     </div>` : ''}
@@ -255,11 +255,15 @@ export function renderHome(S, ui) {
           ${btn('issues', 'Otevřít životní cyklus problémů', 'link')}
         </div>` : ''}
         <div class="card pad stack sidebox">
-          <div class="row"><span class="tile soft">${icon('mic')}</span><div><h2>Trenér a Google Disk</h2><span class="meta">${isSyncConfigured(S) ? (S.sync.lastSyncAt ? `Poslední sync: ${esc(S.sync.lastSyncAt)}` : 'Připraveno k synchronizaci') : 'Lokální režim (bez připojení)'}</span></div></div>
-          <p class="sm">${isSyncConfigured(S) ? 'Mluv přímo s trenérem nad svými reálnými daty, nebo synchronizuj Google Tabulku.' : 'Připoj Google Tabulku v Nastavení pro hlasového trenéra a synchronizaci.'}</p>
+          <div class="row"><span class="tile soft">${icon('mic')}</span><div><h2>ChatGPT a deník</h2><span class="meta">${isSyncConfigured(S) ? (S.sync.lastSyncAt ? `Poslední synchronizace ${esc(S.sync.lastSyncAt)}` : 'Připraveno k synchronizaci') : 'Lokální režim (bez připojení)'}</span></div></div>
           <div class="stack smallspace">
-            ${isSyncConfigured(S) ? btn('coach', 'Hlasový trenér (mikrofon)', 'btn primary full', 'mic') : ''}
-            ${isSyncConfigured(S) ? btn('sync', ui.syncing ? 'Synchronizuji…' : 'Synchronizovat s Diskem', 'btn full', 'sync', ui.syncing ? 'disabled' : '') : btn('settings', 'Připojit Google Tabulku', 'btn primary full', 'cloud')}
+            <p class="sm">V ChatGPT klepni na vlnky a řekni „Použij SpinLab a načti můj deník.“</p>
+            ${S.sync.pilotLocalOnly || !isSyncConfigured(S)
+              ? '<p class="meta">ChatGPT nevidí záznamy uložené jen v tomto zařízení.</p>'
+              : S.sync.dirty ? '<p class="note amber">Máš neodeslané změny. Pro aktuální přehled nejprve synchronizuj deník.</p>'
+              : '<p class="meta">Připojený doplněk čte výběr z tabulky s několikaminutovým zpožděním.</p>'}
+            ${chatGPTLink('primary')}
+            ${isSyncConfigured(S) ? btn('sync', ui.syncing ? 'Synchronizuji…' : 'Synchronizovat s Diskem', 'btn full', 'sync', ui.syncing ? 'disabled' : '') : btn('settings', 'Připojit Google Tabulku', 'btn full', 'cloud')}
           </div>
         </div>
         ${recent ? `<div class="card"><div class="pad"><h3>Poslední trénink</h3></div>${trainingRow(S, recent)}</div>` : ''}
@@ -293,7 +297,7 @@ export function renderPlans(S) {
             ${btn(`cancelprep:${pr.id}`, 'Zrušit', 'link danger')}
           </div>
         </div>
-      </div>`).join('')}</div>` : hint('Zatím nemáš naplánovaný žádný konkrétní trénink. Můžeš si ho vytvořit tady nebo přes hlasového trenéra Gemini.')}
+      </div>`).join('')}</div>` : hint('Zatím nemáš naplánovaný žádný konkrétní trénink. Nový trénink vytvoříš tlačítkem výše.')}
     ${pastPrep.length ? `<details><summary class="sm" style="cursor:pointer">Dříve odehrané / zrušené přípravy (${pastPrep.length})</summary>
       <div class="card" style="margin-top:8px">${pastPrep.map(pr => `<div class="itemrow">
         <span class="grow"><strong>${esc(pr.id)} · ${esc(pr.name)}</strong><span class="sm">${fmt(pr.date)}${pr.trainingId ? ` → ${pr.trainingId}` : ''}</span></span>
@@ -395,7 +399,7 @@ export function renderJournal(S, ui) {
   if (ui.journalTab === 'Historie') {
     content = S.trainings.length
       ? `<div class="card">${S.trainings.map(t => trainingRow(S, t)).join('')}</div>`
-      : `<div class="empty card"><div class="tile soft">${icon('book')}</div><h2>Zatím tu nejsou tréninky</h2><p class="sub">Zapiš trénink ručně nebo synchronizuj Google Tabulku s hlasovým trenérem Gemini.</p>${btn('new', 'Zapsat trénink', 'btn primary', 'plus')}</div>`;
+      : `<div class="empty card"><div class="tile soft">${icon('book')}</div><h2>Zatím tu nejsou tréninky</h2><p class="sub">Zapiš trénink ručně nebo synchronizuj Google Tabulku.</p>${btn('new', 'Zapsat trénink', 'btn primary', 'plus')}</div>`;
   } else if (ui.journalTab === 'Problémy') {
     const filtered = S.problems.filter(p =>
       ui.probFilter === 'all' ? true : ui.probFilter === 'done' ? p.status === 'Vyřešený' : p.status !== 'Vyřešený'
@@ -443,7 +447,7 @@ export function renderJournal(S, ui) {
     }).join('');
     content = `<div class="card pad stack">
       <h2>Četnost témat a srovnání Cvičení vs. Zápas</h2>
-      <p class="sm">Stejné metriky se při synchronizaci automaticky propisují do listu <b>Statistiky</b>, aby z nich Gemini přesně doporučoval další tréninky.</p>
+      <p class="sm">Stejné metriky se při synchronizaci automaticky propisují do listu <b>Statistiky</b>.</p>
       ${rowsHtml ? `<div class="card">${rowsHtml}</div>` : '<p class="sm">Zatím bez hodnocení témat.</p>'}
     </div>`;
   } else {

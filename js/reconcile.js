@@ -182,6 +182,7 @@ export function reconcileInbox(currentState, rawRows, opts = {}) {
   const heldParentIds = new Set();
 
   for (const { raw, row } of indexed) {
+    const source = raw.fromTsv ? 'TSV' : 'Nové_záznamy';
     const issues = [];
     const warnings = [];
 
@@ -302,7 +303,7 @@ export function reconcileInbox(currentState, rawRows, opts = {}) {
           notes: row.Poznámka || '',
           played: [],
           counts: [],
-          source: 'Gemini',
+          source,
           updatedAt: stamp,
         };
 
@@ -434,7 +435,7 @@ export function reconcileInbox(currentState, rawRows, opts = {}) {
           rubber: '',
           receiveKind: '',
           note: row.Poznámka || '',
-          source: 'Gemini',
+          source,
           updatedAt: stamp,
         };
 
@@ -586,7 +587,7 @@ export function reconcileInbox(currentState, rawRows, opts = {}) {
           verification: row.Ověření || '',
           history: [`${effectiveDate}${row.ID_vazby ? ` (${row.ID_vazby})` : ''}: ${row.Poznámka}`],
           updatedAt: stamp,
-          source: 'Gemini',
+          source,
         };
 
         if (forceReviewReason && !issues.length) {
@@ -743,13 +744,13 @@ export function reconcileInbox(currentState, rawRows, opts = {}) {
           date: parsedDate,
           partOfDay: row.Část_dne || '',
           status: 'Naplánovaný',
-          name: firstBlk ? (parsedBlocks.length === 1 ? firstBlk.name : `${firstBlk.name} (+${parsedBlocks.length - 1})`) : (row.Kód_tématu ? topicName(nextState, row.Kód_tématu) : 'Návrh z Gemini'),
+          name: firstBlk ? (parsedBlocks.length === 1 ? firstBlk.name : `${firstBlk.name} (+${parsedBlocks.length - 1})`) : (row.Kód_tématu ? topicName(nextState, row.Kód_tématu) : 'Návrh z tabulky'),
           blockIds: parsedBlocks,
           minutes: minutesNum || (firstBlk ? firstBlk.minutes : 0),
           topicCode: row.Kód_tématu || firstBlk?.topicCode || '',
           problemId: row.ID_vazby || '',
           sparringHint: row.Poznámka || '',
-          source: 'Gemini',
+          source,
           trainingId: '',
           updatedAt: stamp,
         };
