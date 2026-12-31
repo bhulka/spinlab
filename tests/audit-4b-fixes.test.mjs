@@ -29,7 +29,7 @@ function makeBlob(bytes, type = 'application/octet-stream', name = '') {
 }
 const signedToBuf = arr => Buffer.from(arr.map(b => (b < 0 ? b + 256 : b)));
 
-function makeGas(initial = makeReady()) {
+function makeGas(initial = makeReady(), { locale = null } = {}) {
   const sheets = {};
   const formulas = {};
   const sProps = new Map([['SPINLAB_SECRET_TOKEN', TOKEN], ['SPINLAB_REVISION', '1']]);
@@ -74,6 +74,7 @@ function makeGas(initial = makeReady()) {
     getName: () => 'Audit4BTest',
     getId: () => 'audit-4b-1',
     getSpreadsheetTimeZone: () => 'Europe/Prague',
+    ...(locale ? { getSpreadsheetLocale: () => locale } : {}),
     getSheetByName: n => (sheets[n] ? makeSheet(n) : null),
     insertSheet(n) { sheets[n] = []; formulas[n] = []; return makeSheet(n); },
     toast() {},
@@ -219,4 +220,48 @@ test('4B-N5b: remote deletion of active custom plan resets dangling currentPlan 
   assert.equal(renderPlans(out).includes('Dnešní plán'), true);
   assert.equal(out.active.planId, 'm1');
   assert.equal(renderHome(out, { localOk: true, syncing: false }).includes('Probíhá trénink'), true);
+});
+
+test('Czech locale (cs_CZ) uses semicolon separators in Hodnocení Téma and Statistiky formulas; en_US uses commas', () => {
+  const cz = makeGas(makeReady(), { locale: 'cs_CZ' });
+  const czTema = cz.sheets[cz.SHEETS.hodnoceni][1][4];
+  assert.equal(czTema, '=IF(D2="";"";IFERROR(VLOOKUP(D2;\'Katalog\'!$A$2:$C$300;3;FALSE);D2))');
+
+  // Verify pushAtomic also uses semicolons on cs_CZ
+  const p = cz.pull();
+  const trId = p.data.treninky[0].ID;
+  const rAtomic = cz.post({
+    token: TOKEN,
+    action: 'pushAtomic',
+    baseRevision: p.revision,
+    expectedSheetHash: p.sheetHash,
+    batchOpId: 'cz-atomic-1',
+    ops: [{
+      table: 'hodnoceni',
+      op: 'create',
+      id: 'L-H-cz-1',
+      row: { ID: 'L-H-cz-1', ID_tréninku: trId, Datum: '2026-12-31', Kód_tématu: 'BH3', Situace: 'Zápas', Známka: '4', Pozorování: 'CZ test' },
+    }],
+  });
+  assert.equal(rAtomic.ok, true);
+  const lastRowIdx = cz.sheets[cz.SHEETS.hodnoceni].length - 1;
+  assert.equal(
+    cz.sheets[cz.SHEETS.hodnoceni][lastRowIdx][4],
+    `=IF(D${lastRowIdx + 1}="";"";IFERROR(VLOOKUP(D${lastRowIdx + 1};'Katalog'!$A$2:$C$300;3;FALSE);D${lastRowIdx + 1}))`
+  );
+
+  // Verify repairHodnoceniFormulas_ fixes pre-existing comma formulas and refreshStatistiky_ uses semicolons
+  cz.sheets[cz.SHEETS.hodnoceni][1][4] = '=IF(D2="","",IFERROR(VLOOKUP(D2,\'Katalog\'!$A$2:$C$300,3,FALSE),D2))';
+  const repaired = cz.ctx.repairHodnoceniFormulas_(cz.ss);
+  assert.ok(repaired >= 16);
+  assert.equal(cz.sheets[cz.SHEETS.hodnoceni][1][4], '=IF(D2="";"";IFERROR(VLOOKUP(D2;\'Katalog\'!$A$2:$C$300;3;FALSE);D2))');
+
+  cz.sheets[cz.SHEETS.statistiky] = Array.from({ length: 10 }, () => ['', '', '', '', '', '', '']);
+  cz.ctx.refreshStatistiky_(cz.ss);
+  assert.match(cz.sheets[cz.SHEETS.statistiky][9][3], /^=COUNTIF\('Hodnocení'!\$D\$2:\$D\$601;A10\)$/);
+  assert.match(cz.sheets[cz.SHEETS.statistiky][9][4], /;2\);""\)$/);
+
+  // Verify en_US still emits commas
+  const us = makeGas(makeReady(), { locale: 'en_US' });
+  assert.equal(us.sheets[us.SHEETS.hodnoceni][1][4], '=IF(D2="","",IFERROR(VLOOKUP(D2,\'Katalog\'!$A$2:$C$300,3,FALSE),D2))');
 });

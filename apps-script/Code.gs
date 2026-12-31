@@ -142,8 +142,13 @@ function resetujTokenSpinLab() {
 }
 
 function prepocitatStatistikyMenu() {
-  refreshStatistiky_(SpreadsheetApp.getActiveSpreadsheet());
-  SpreadsheetApp.getActiveSpreadsheet().toast('Statistiky byly přepočítány.', 'SpinLab', 4);
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const repaired = repairHodnoceniFormulas_(ss);
+  refreshStatistiky_(ss);
+  try {
+    if (typeof spinlabHlasObnovit === 'function') spinlabHlasObnovit();
+  } catch (e) {}
+  ss.toast('Statistiky přepočítány a opraveno ' + repaired + ' vzorců Téma v listu Hodnocení.', 'SpinLab', 5);
 }
 
 function nastavitGeminiApiKlic() {
@@ -1178,6 +1183,25 @@ function recordDraftIds_(ss, newMappings) {
   }
 }
 
+function formulaSep_(ss) {
+  if (!ss || typeof ss.getSpreadsheetLocale !== 'function') return ',';
+  const loc = String(ss.getSpreadsheetLocale() || '').trim().toLowerCase().replace('-', '_');
+  if (!loc) return ',';
+  const lang = loc.split('_')[0];
+  const commaLangs = {
+    en: true, ja: true, ko: true, zh: true, th: true, hi: true, he: true, iw: true,
+    ar: true, bn: true, ta: true, te: true, ml: true, kn: true, gu: true, mr: true,
+    pa: true, my: true, km: true, lo: true, ms: true, tl: true, fil: true,
+  };
+  if (commaLangs[lang] || loc === 'es_mx' || loc === 'es_419') return ',';
+  return ';';
+}
+
+function topicLookupFormula_(rowNum, sep) {
+  const s = sep || ',';
+  return '=IF(D' + rowNum + '=""' + s + '""' + s + 'IFERROR(VLOOKUP(D' + rowNum + s + '\'Katalog\'!$A$2:$C$300' + s + '3' + s + 'FALSE)' + s + 'D' + rowNum + '))';
+}
+
 function buildSheetRow_(headers, colPositions, lastCol, existingRow, rec, rowNum, opts) {
   opts = opts || {};
   const outRow = existingRow ? existingRow.slice() : new Array(lastCol).fill('');
@@ -1185,7 +1209,7 @@ function buildSheetRow_(headers, colPositions, lastCol, existingRow, rec, rowNum
   headers.forEach((h, colIdx) => {
     const targetCol = colPositions[colIdx];
     if (opts.topicLookupCol && colIdx + 1 === opts.topicLookupCol) {
-      outRow[targetCol] = '=IF(D' + rowNum + '="","",IFERROR(VLOOKUP(D' + rowNum + ',\'Katalog\'!$A$2:$C$300,3,FALSE),D' + rowNum + '))';
+      outRow[targetCol] = topicLookupFormula_(rowNum, opts.formulaSep);
       return;
     }
     const v = rec[h];
@@ -1322,7 +1346,8 @@ function atomicRows_(ss, states, ops, batchOpId, idMap) {
       drafts[draft]={table:o.table,id:o.finalId,hash:hashRecord_(o.table,o.row)};
     }
     if (meta.percentCol) percent.push([meta.sheet,row,st.colPositions[meta.percentCol-1]+1]);
-    const cells = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, null, o.row, row, meta);
+    const rowMeta = meta.topicLookupCol ? Object.assign({ formulaSep: formulaSep_(ss) }, meta) : meta;
+    const cells = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, null, o.row, row, rowMeta);
     const edits = [];
     st.colPositions.forEach((col,i)=>{
       const field = meta.headers[i];
@@ -1562,10 +1587,13 @@ function applyRowOps_(ss, rawOps, opts) {
     opsByTable[o.table].push(o);
   });
 
+  const formulaSep = formulaSep_(ss);
+
   Object.keys(opsByTable).forEach(tableKey => {
     const st = tableState[tableKey];
     const ws = st.ws;
     const meta = st.meta;
+    const rowMeta = meta.topicLookupCol ? Object.assign({ formulaSep: formulaSep }, meta) : meta;
     const list = opsByTable[tableKey];
     const appends = [];
     const deleteRowNums = [];
@@ -1598,7 +1626,7 @@ function applyRowOps_(ss, rawOps, opts) {
       }
       if (!o.row) return;
       if (existing) {
-        const rowValues = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, existing.rawRow, o.row, existing.rowNum, meta);
+        const rowValues = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, existing.rawRow, o.row, existing.rowNum, rowMeta);
         if (o.updateDraftHash && isLocalDraftId_(o.id) && st.draftColIdx >= 0) {
           rowValues[st.draftColIdx] = encodeDraftCell_(o.id, o.updateDraftHash);
         }
@@ -1621,7 +1649,7 @@ function applyRowOps_(ss, rawOps, opts) {
       const startRow = Math.max(2, ws.getLastRow() + 1);
       const tableDraftMappings = Object.assign({}, repairMappings);
       const matrix = appends.map((o, idx) => {
-        const rowValues = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, null, o.row, startRow + idx, meta);
+        const rowValues = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, null, o.row, startRow + idx, rowMeta);
         const dk = effectiveDraftKeyForAppend_(o);
         if (dk && st.draftColIdx >= 0) {
           const rowHash = o.row ? hashRecord_(tableKey, o.row) : '';
@@ -1715,6 +1743,7 @@ function writeTable_(ss, sheetName, headers, records, opts) {
     return;
   }
 
+  const formulaSep = formulaSep_(ss);
   const matrix = records.map((rec, idx) => {
     const rowNum = idx + 2;
     const outRow = Array.from({ length: lastCol }, () => '');
@@ -1728,7 +1757,7 @@ function writeTable_(ss, sheetName, headers, records, opts) {
     headers.forEach((h, colIdx) => {
       const targetCol = colPositions[colIdx];
       if (opts.topicLookupCol && colIdx + 1 === opts.topicLookupCol) {
-        outRow[targetCol] = '=IF(D' + rowNum + '="","",IFERROR(VLOOKUP(D' + rowNum + ',\'Katalog\'!$A$2:$C$300,3,FALSE),D' + rowNum + '))';
+        outRow[targetCol] = topicLookupFormula_(rowNum, formulaSep);
         return;
       }
       let v = rec[h];
@@ -1763,11 +1792,32 @@ function writeTable_(ss, sheetName, headers, records, opts) {
   }
 }
 
+function repairHodnoceniFormulas_(ss) {
+  const ws = ss && ss.getSheetByName(SHEETS.hodnoceni);
+  if (!ws) return 0;
+  const lastRow = ws.getLastRow();
+  if (lastRow < 2) return 0;
+  const lastCol = Math.max(ws.getLastColumn(), HEADERS.hodnoceni.length);
+  const headerRow = ws.getRange(1, 1, 1, lastCol).getValues()[0].map(c => String(c || '').trim());
+  const idCol = headerRow.indexOf('ID');
+  const topicCol = headerRow.indexOf('Téma');
+  if (topicCol < 0) return 0;
+  const sep = formulaSep_(ss);
+  const ids = ws.getRange(2, (idCol >= 0 ? idCol : 0) + 1, lastRow - 1, 1).getValues();
+  const out = ids.map((r, idx) => {
+    const hasId = String(r[0] === null || r[0] === undefined ? '' : r[0]).trim() !== '';
+    return [hasId ? topicLookupFormula_(idx + 2, sep) : ''];
+  });
+  ws.getRange(2, topicCol + 1, out.length, 1).setValues(out);
+  return out.filter(r => r[0] !== '').length;
+}
+
 function refreshStatistiky_(ss) {
   const ws = ss.getSheetByName(SHEETS.statistiky);
   if (!ws) return;
   const katalog = readSheetObjects_(ss, SHEETS.katalog, HEADERS.katalog).filter(k => String(k.Aktivní || '').trim().toLowerCase() !== 'ne');
   const endR = CALC_MAX_ROWS;
+  const s = formulaSep_(ss);
 
   const lastRow = ws.getLastRow();
   if (lastRow >= 10) {
@@ -1781,10 +1831,10 @@ function refreshStatistiky_(ss) {
       k.Kód,
       k.Téma,
       k.Oblast,
-      '=COUNTIF(\'Hodnocení\'!$D$2:$D$' + endR + ',A' + r + ')',
-      '=IFERROR(ROUND(AVERAGEIFS(\'Hodnocení\'!$G$2:$G$' + endR + ',\'Hodnocení\'!$D$2:$D$' + endR + ',A' + r + ',\'Hodnocení\'!$F$2:$F$' + endR + ',"Cvičení"),2),"")',
-      '=IFERROR(ROUND(AVERAGEIFS(\'Hodnocení\'!$G$2:$G$' + endR + ',\'Hodnocení\'!$D$2:$D$' + endR + ',A' + r + ',\'Hodnocení\'!$F$2:$F$' + endR + ',"Zápas"),2),"")',
-      '=COUNTIFS(\'Problémy\'!$D$2:$D$' + endR + ',A' + r + ',\'Problémy\'!$F$2:$F$' + endR + ',"Otevřený")+COUNTIFS(\'Problémy\'!$D$2:$D$' + endR + ',A' + r + ',\'Problémy\'!$F$2:$F$' + endR + ',"Řeší se")',
+      '=COUNTIF(\'Hodnocení\'!$D$2:$D$' + endR + s + 'A' + r + ')',
+      '=IFERROR(ROUND(AVERAGEIFS(\'Hodnocení\'!$G$2:$G$' + endR + s + '\'Hodnocení\'!$D$2:$D$' + endR + s + 'A' + r + s + '\'Hodnocení\'!$F$2:$F$' + endR + s + '"Cvičení")' + s + '2)' + s + '"")',
+      '=IFERROR(ROUND(AVERAGEIFS(\'Hodnocení\'!$G$2:$G$' + endR + s + '\'Hodnocení\'!$D$2:$D$' + endR + s + 'A' + r + s + '\'Hodnocení\'!$F$2:$F$' + endR + s + '"Zápas")' + s + '2)' + s + '"")',
+      '=COUNTIFS(\'Problémy\'!$D$2:$D$' + endR + s + 'A' + r + s + '\'Problémy\'!$F$2:$F$' + endR + s + '"Otevřený")+COUNTIFS(\'Problémy\'!$D$2:$D$' + endR + s + 'A' + r + s + '\'Problémy\'!$F$2:$F$' + endR + s + '"Řeší se")',
     ];
   });
   ws.getRange(10, 1, rows.length, 7).setValues(rows);
