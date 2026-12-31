@@ -143,8 +143,20 @@ function resetujTokenSpinLab() {
 
 function prepocitatStatistikyMenu() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const repaired = repairHodnoceniFormulas_(ss);
-  refreshStatistiky_(ss);
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(15000)) throw Error('Probíhá synchronizace. Zopakuj přepočet za chvíli.');
+  let repaired;
+  try {
+    restoreRows_(ss);
+    // Validate all dependent sheet headers before mutating Hodnocení or Statistiky.
+    const hodnoceniPlan = hodnoceniFormulaPlan_(ss);
+    const statsPlan = statistikyPlan_(ss);
+    repaired = repairHodnoceniFormulas_(ss, hodnoceniPlan);
+    refreshStatistiky_(ss, statsPlan);
+    SpreadsheetApp.flush();
+  } finally {
+    lock.releaseLock();
+  }
   try {
     if (typeof spinlabHlasObnovit === 'function') spinlabHlasObnovit();
   } catch (e) {}
@@ -658,6 +670,7 @@ function handlePush_(ss, body) {
         error: 'Tabulka byla mezitím ručně upravena. Načti data znovu před uložením.',
       };
     }
+    statistikyPlan_(ss);
     writeCanonicalData_(ss, body.data || {});
     refreshStatistiky_(ss);
   }
@@ -880,6 +893,7 @@ function handleCommitInbox_(ss, body) {
       katalogChanged = Boolean(opRes.katalogChanged);
     }
   } else if (body.data) {
+    statistikyPlan_(ss);
     writeCanonicalData_(ss, body.data);
     katalogChanged = true;
   }
@@ -1197,9 +1211,40 @@ function formulaSep_(ss) {
   return ';';
 }
 
-function topicLookupFormula_(rowNum, sep) {
-  const s = sep || ',';
-  return '=IF(D' + rowNum + '=""' + s + '""' + s + 'IFERROR(VLOOKUP(D' + rowNum + s + '\'Katalog\'!$A$2:$C$300' + s + '3' + s + 'FALSE)' + s + 'D' + rowNum + '))';
+// Use physical header positions, including any columns added by the owner.
+function formulaColumn_(index) {
+  let label = '';
+  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) {
+    label = String.fromCharCode(65 + (n - 1) % 26) + label;
+  }
+  return label;
+}
+
+function formulaHeaders_(ss, key) {
+  const ws = ss.getSheetByName(SHEETS[key]);
+  if (!ws || !ws.getLastColumn()) return HEADERS[key];
+  return ws.getRange(1, 1, 1, ws.getLastColumn()).getValues()[0].map(v => String(v || '').trim());
+}
+
+function formulaIndex_(headers, field) {
+  const i = headers.indexOf(field);
+  if (i < 0 || headers.lastIndexOf(field) !== i) throw Error('Zkontroluj záhlaví sloupce ' + field + '.');
+  return i;
+}
+
+function topicLookup_(ss, codeIndex) {
+  const headers = formulaHeaders_(ss, 'katalog');
+  const key = formulaIndex_(headers, 'Kód');
+  const title = formulaIndex_(headers, 'Téma');
+  const from = formulaColumn_(key), to = formulaColumn_(title);
+  const s = formulaSep_(ss), code = formulaColumn_(codeIndex);
+  return row => {
+    const cell = code + row;
+    const lookup = title > key
+      ? "VLOOKUP(" + cell + s + "'Katalog'!$" + from + "$2:$" + to + "$300" + s + (title - key + 1) + s + "FALSE)"
+      : "INDEX('Katalog'!$" + to + "$2:$" + to + "$300" + s + "MATCH(" + cell + s + "'Katalog'!$" + from + "$2:$" + from + "$300" + s + "0))";
+    return '=IF(' + cell + '=""' + s + '""' + s + 'IFERROR(' + lookup + s + cell + '))';
+  };
 }
 
 function buildSheetRow_(headers, colPositions, lastCol, existingRow, rec, rowNum, opts) {
@@ -1209,7 +1254,7 @@ function buildSheetRow_(headers, colPositions, lastCol, existingRow, rec, rowNum
   headers.forEach((h, colIdx) => {
     const targetCol = colPositions[colIdx];
     if (opts.topicLookupCol && colIdx + 1 === opts.topicLookupCol) {
-      outRow[targetCol] = topicLookupFormula_(rowNum, opts.formulaSep);
+      outRow[targetCol] = opts.topicFormula(rowNum);
       return;
     }
     const v = rec[h];
@@ -1233,17 +1278,15 @@ function buildSheetRow_(headers, colPositions, lastCol, existingRow, rec, rowNum
 
 function inspectTableRows_(ss, tableKey) {
   const meta = TABLE_META[tableKey];
-  let ws = ss.getSheetByName(meta.sheet);
+  const ws = ss.getSheetByName(meta.sheet);
   if (!ws) {
-    ws = ss.insertSheet(meta.sheet);
-    ws.getRange(1, 1, 1, meta.headers.length).setValues([meta.headers]);
+    // Defer creating missing sheets until the complete batch has passed validation.
+    return { ws: null, meta, lastCol: meta.headers.length, colPositions: meta.headers.map((_, i) => i),
+      draftColIdx: -1, byId: {}, byDraftId: {} };
   }
   const lastCol = Math.max(ws.getLastColumn(), meta.headers.length);
   const headerRow = ws.getRange(1, 1, 1, lastCol).getValues()[0].map(c => String(c || '').trim());
-  const colPositions = meta.headers.map((h, idx) => {
-    const found = headerRow.indexOf(h);
-    return found >= 0 ? found : idx;
-  });
+  const colPositions = meta.headers.map(h => formulaIndex_(headerRow, h));
   const draftColIdx = headerRow.indexOf(DRAFT_ID_HEADER);
   const tz = ss.getSpreadsheetTimeZone();
   const byId = {};
@@ -1301,7 +1344,9 @@ function restoreRows_(ss) {
   const rows = Array.isArray(tx) ? tx : tx.parts;
   if (getRevision_() === revision) {
     for (const part of rows.reverse()) {
-      const range = ss.getSheetByName(part.sheet).getRange(part.row,part.col,1,part.before.length);
+      const ws = ss.getSheetByName(part.sheet);
+      if (!ws) continue;
+      const range = ws.getRange(part.row,part.col,1,part.before.length);
       const now = encodedCells_(range);
       const normal = v => v?.formula || (v?.date != null ? formatCell_(new Date(v.date),ss.getSpreadsheetTimeZone()) : String(v ?? ''));
       const same = (v,w) => normal(v) === normal(w);
@@ -1320,7 +1365,8 @@ function restoreRows_(ss) {
       recordOpLog_(tx.batchOpId,{revision:revision+1,idMap:tx.idMap});
     }
     for (const [sheet,row,col] of tx.percent) {
-      ss.getSheetByName(sheet).getRange(row,col,1,1).setNumberFormat('0%');
+      const ws = ss.getSheetByName(sheet);
+      if (ws) ws.getRange(row,col,1,1).setNumberFormat('0%');
     }
     if (Object.keys(tx.drafts).length) recordDraftIds_(ss,tx.drafts);
   }
@@ -1330,6 +1376,10 @@ function restoreRows_(ss) {
 function atomicRows_(ss, states, ops, batchOpId, idMap) {
   const drafts = {}, percent = [];
   const parts = [], seen = new Set(), last = {};
+  const missingSheetsToCreate = new Set();
+  const draftColsToCreate = new Set();
+  const draftColMap = {};
+  const lastColMap = {};
   for (const o of ops) {
     if (o.skipWrite) continue;
     const st = states[o.table], ws = st.ws, meta = st.meta;
@@ -1338,16 +1388,24 @@ function atomicRows_(ss, states, ops, batchOpId, idMap) {
       throw Error('Duplicitní nebo neplatný řádek souhrnu.');
     }
     seen.add(key);
-    if (!last[o.table]) last[o.table] = ws.getLastRow();
+    if (!ws) missingSheetsToCreate.add(o.table);
+    if (last[o.table] === undefined) last[o.table] = ws ? ws.getLastRow() : 1;
     const row = existing ? existing.rowNum : ++last[o.table];
     const draft = !existing && meta.prefix && effectiveDraftKeyForAppend_(o);
+    let draftCol = st.draftColIdx;
+    let effectiveLastCol = st.lastCol;
     if (draft) {
-      ensureDraftIdColumn_(st);
+      if (draftColMap[o.table] === undefined) {
+        draftColMap[o.table] = st.draftColIdx >= 0 ? st.draftColIdx : st.lastCol;
+        lastColMap[o.table] = st.draftColIdx >= 0 ? st.lastCol : st.lastCol + 1;
+      }
+      draftCol = draftColMap[o.table];
+      effectiveLastCol = lastColMap[o.table];
+      if (st.draftColIdx < 0) draftColsToCreate.add(o.table);
       drafts[draft]={table:o.table,id:o.finalId,hash:hashRecord_(o.table,o.row)};
     }
     if (meta.percentCol) percent.push([meta.sheet,row,st.colPositions[meta.percentCol-1]+1]);
-    const rowMeta = meta.topicLookupCol ? Object.assign({ formulaSep: formulaSep_(ss) }, meta) : meta;
-    const cells = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, null, o.row, row, rowMeta);
+    const cells = buildSheetRow_(meta.headers, st.colPositions, effectiveLastCol, null, o.row, row, meta);
     const edits = [];
     st.colPositions.forEach((col,i)=>{
       const field = meta.headers[i];
@@ -1357,7 +1415,7 @@ function atomicRows_(ss, states, ops, batchOpId, idMap) {
       if (meta.topicLookupCol === i+1) v = {formula:v};
       edits.push([col,v]);
     });
-    if (draft) edits.push([st.draftColIdx,encodeDraftCell_(draft,hashRecord_(o.table,o.row))]);
+    if (draft) edits.push([draftCol,encodeDraftCell_(draft,hashRecord_(o.table,o.row))]);
     edits.sort((a,b)=>a[0]-b[0]);
     let part;
     for (const [col,v] of edits) {
@@ -1370,7 +1428,10 @@ function atomicRows_(ss, states, ops, batchOpId, idMap) {
   }
   if (!parts.length) return;
   const range = part => ss.getSheetByName(part.sheet).getRange(part.row,part.col,1,part.after.length);
-  for (const part of parts) part.before = encodedCells_(range(part));
+  for (const part of parts) {
+    const ws = ss.getSheetByName(part.sheet);
+    part.before = ws ? encodedCells_(ws.getRange(part.row,part.col,1,part.after.length)) : new Array(part.after.length).fill('');
+  }
   const props = PropertiesService.getScriptProperties();
   const raw = Utilities.newBlob(JSON.stringify({parts,batchOpId,idMap,percent,drafts}),'application/json','rows.json');
   const chunks = Utilities.base64Encode(Utilities.gzip(raw).getBytes()).match(/.{1,8000}/g);
@@ -1382,6 +1443,14 @@ function atomicRows_(ss, states, ops, batchOpId, idMap) {
     endRows_(props,chunks.length);
     throw e;
   }
+  missingSheetsToCreate.forEach(tableKey => {
+    const st = states[tableKey];
+    if (!st.ws) {
+      st.ws = ss.insertSheet(st.meta.sheet);
+      st.ws.getRange(1, 1, 1, st.meta.headers.length).setValues([st.meta.headers]);
+    }
+  });
+  draftColsToCreate.forEach(tableKey => ensureDraftIdColumn_(states[tableKey]));
   for (const part of parts) range(part).setValues([storedCells_(part.after)]);
   SpreadsheetApp.flush();
 }
@@ -1575,6 +1644,14 @@ function applyRowOps_(ss, rawOps, opts) {
     };
   }
 
+  if (tableState.katalog) {
+    statistikyPlan_(ss);
+  }
+  const ratings = tableState.hodnoceni;
+  if (ratings) {
+    const codeIndex = ratings.colPositions[formulaIndex_(ratings.meta.headers, 'Kód_tématu')];
+    ratings.meta = Object.assign({}, ratings.meta, { topicFormula: topicLookup_(ss, codeIndex) });
+  }
   if (opts.atomic) {
     atomicRows_(ss, tableState, ops, opts.batchOpId, idMap);
     return {ok:true, idMap, hadDraftMatch, katalogChanged:!!tableState.katalog};
@@ -1587,14 +1664,19 @@ function applyRowOps_(ss, rawOps, opts) {
     opsByTable[o.table].push(o);
   });
 
-  const formulaSep = formulaSep_(ss);
-
+  let katalogChanged = false;
   Object.keys(opsByTable).forEach(tableKey => {
     const st = tableState[tableKey];
-    const ws = st.ws;
     const meta = st.meta;
-    const rowMeta = meta.topicLookupCol ? Object.assign({ formulaSep: formulaSep }, meta) : meta;
     const list = opsByTable[tableKey];
+    const hasCreates = list.some(o => !o.skipWrite && o.op !== 'delete' && o.row && !st.byId[o.finalId]);
+    if (!st.ws && !hasCreates) return;
+    if (!st.ws) {
+      st.ws = ss.insertSheet(st.meta.sheet);
+      st.ws.getRange(1, 1, 1, st.meta.headers.length).setValues([st.meta.headers]);
+    }
+    const ws = st.ws;
+    if (tableKey === 'katalog') katalogChanged = true;
     const appends = [];
     const deleteRowNums = [];
     const repairMappings = {};
@@ -1626,7 +1708,7 @@ function applyRowOps_(ss, rawOps, opts) {
       }
       if (!o.row) return;
       if (existing) {
-        const rowValues = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, existing.rawRow, o.row, existing.rowNum, rowMeta);
+        const rowValues = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, existing.rawRow, o.row, existing.rowNum, meta);
         if (o.updateDraftHash && isLocalDraftId_(o.id) && st.draftColIdx >= 0) {
           rowValues[st.draftColIdx] = encodeDraftCell_(o.id, o.updateDraftHash);
         }
@@ -1649,7 +1731,7 @@ function applyRowOps_(ss, rawOps, opts) {
       const startRow = Math.max(2, ws.getLastRow() + 1);
       const tableDraftMappings = Object.assign({}, repairMappings);
       const matrix = appends.map((o, idx) => {
-        const rowValues = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, null, o.row, startRow + idx, rowMeta);
+        const rowValues = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, null, o.row, startRow + idx, meta);
         const dk = effectiveDraftKeyForAppend_(o);
         if (dk && st.draftColIdx >= 0) {
           const rowHash = o.row ? hashRecord_(tableKey, o.row) : '';
@@ -1681,19 +1763,44 @@ function applyRowOps_(ss, rawOps, opts) {
     }
   });
 
-  return { ok: true, idMap: idMap, katalogChanged: Boolean(opsByTable.katalog), hadDraftMatch: hadDraftMatch };
+  return { ok: true, idMap: idMap, katalogChanged: katalogChanged, hadDraftMatch: hadDraftMatch };
 }
 
 function writeCanonicalData_(ss, data) {
   if (!data || typeof data !== 'object') return;
-  if (Array.isArray(data.profil)) writeTable_(ss, SHEETS.profil, HEADERS.profil, data.profil);
-  if (Array.isArray(data.cile)) writeTable_(ss, SHEETS.cile, HEADERS.cile, data.cile);
-  if (Array.isArray(data.katalog)) writeTable_(ss, SHEETS.katalog, HEADERS.katalog, data.katalog);
-  if (Array.isArray(data.plany)) writeTable_(ss, SHEETS.plany, HEADERS.plany, data.plany);
-  if (Array.isArray(data.priprava)) writeTable_(ss, SHEETS.priprava, HEADERS.priprava, data.priprava);
-  if (Array.isArray(data.treninky)) writeTable_(ss, SHEETS.treninky, HEADERS.treninky, data.treninky, { percentCol: 8 });
-  if (Array.isArray(data.hodnoceni)) writeTable_(ss, SHEETS.hodnoceni, HEADERS.hodnoceni, data.hodnoceni, { topicLookupCol: 5 });
-  if (Array.isArray(data.problemy)) writeTable_(ss, SHEETS.problemy, HEADERS.problemy, data.problemy);
+  const specs = [
+    ['profil', SHEETS.profil, HEADERS.profil, {}],
+    ['cile', SHEETS.cile, HEADERS.cile, {}],
+    ['katalog', SHEETS.katalog, HEADERS.katalog, {}],
+    ['plany', SHEETS.plany, HEADERS.plany, {}],
+    ['priprava', SHEETS.priprava, HEADERS.priprava, {}],
+    ['treninky', SHEETS.treninky, HEADERS.treninky, { percentCol: 8 }],
+    ['hodnoceni', SHEETS.hodnoceni, HEADERS.hodnoceni, { topicLookupCol: 5 }],
+    ['problemy', SHEETS.problemy, HEADERS.problemy, {}],
+  ].filter(([key]) => Array.isArray(data[key]));
+
+  // Validate all target headers and downstream formula headers BEFORE any mutation or sheet creation.
+  const plans = specs.map(([key, sheetName, headers, opts]) => {
+    const ws = ss.getSheetByName(sheetName);
+    let colPositions;
+    if (ws) {
+      const lastCol = Math.max(ws.getLastColumn(), headers.length);
+      const headerRow = ws.getRange(1, 1, 1, lastCol).getValues()[0].map(c => String(c || '').trim());
+      colPositions = headers.map(h => formulaIndex_(headerRow, h));
+    } else {
+      colPositions = headers.map((_, i) => i);
+    }
+    const tableOpts = Object.assign({}, opts);
+    if (opts.topicLookupCol && data[key].length > 0) {
+      const codeIndex = colPositions[formulaIndex_(headers, 'Kód_tématu')];
+      tableOpts.topicFormula = topicLookup_(ss, codeIndex);
+    }
+    return [sheetName, headers, data[key], tableOpts];
+  });
+
+  plans.forEach(([sheetName, headers, records, tableOpts]) => {
+    writeTable_(ss, sheetName, headers, records, tableOpts);
+  });
 
   // Persist record hashes right after canonical write so manual sheet edits are always detectable!
   saveRecordHashes_(computeCanonicalHashes_(readAllCanonical_(ss)));
@@ -1709,10 +1816,7 @@ function writeTable_(ss, sheetName, headers, records, opts) {
 
   const lastCol = Math.max(ws.getLastColumn(), headers.length);
   const headerRow = ws.getRange(1, 1, 1, lastCol).getValues()[0].map(c => String(c || '').trim());
-  const colPositions = headers.map((h, idx) => {
-    const found = headerRow.indexOf(h);
-    return found >= 0 ? found : idx;
-  });
+  const colPositions = headers.map(h => formulaIndex_(headerRow, h));
 
   // Preserve any extra user-added columns beyond our managed headers — KEYED BY RECORD ID (col 0)
   const idHeader = headers[0];
@@ -1743,7 +1847,9 @@ function writeTable_(ss, sheetName, headers, records, opts) {
     return;
   }
 
-  const formulaSep = formulaSep_(ss);
+  const topicFormula = opts.topicLookupCol && !opts.topicFormula
+    ? topicLookup_(ss, colPositions[formulaIndex_(headers, 'Kód_tématu')])
+    : opts.topicFormula;
   const matrix = records.map((rec, idx) => {
     const rowNum = idx + 2;
     const outRow = Array.from({ length: lastCol }, () => '');
@@ -1757,7 +1863,7 @@ function writeTable_(ss, sheetName, headers, records, opts) {
     headers.forEach((h, colIdx) => {
       const targetCol = colPositions[colIdx];
       if (opts.topicLookupCol && colIdx + 1 === opts.topicLookupCol) {
-        outRow[targetCol] = topicLookupFormula_(rowNum, formulaSep);
+        outRow[targetCol] = topicFormula(rowNum);
         return;
       }
       let v = rec[h];
@@ -1792,32 +1898,65 @@ function writeTable_(ss, sheetName, headers, records, opts) {
   }
 }
 
-function repairHodnoceniFormulas_(ss) {
+function hodnoceniFormulaPlan_(ss) {
   const ws = ss && ss.getSheetByName(SHEETS.hodnoceni);
-  if (!ws) return 0;
+  if (!ws) return null;
   const lastRow = ws.getLastRow();
-  if (lastRow < 2) return 0;
+  if (lastRow < 2) return null;
   const lastCol = Math.max(ws.getLastColumn(), HEADERS.hodnoceni.length);
   const headerRow = ws.getRange(1, 1, 1, lastCol).getValues()[0].map(c => String(c || '').trim());
-  const idCol = headerRow.indexOf('ID');
-  const topicCol = headerRow.indexOf('Téma');
-  if (topicCol < 0) return 0;
-  const sep = formulaSep_(ss);
-  const ids = ws.getRange(2, (idCol >= 0 ? idCol : 0) + 1, lastRow - 1, 1).getValues();
-  const out = ids.map((r, idx) => {
-    const hasId = String(r[0] === null || r[0] === undefined ? '' : r[0]).trim() !== '';
-    return [hasId ? topicLookupFormula_(idx + 2, sep) : ''];
-  });
-  ws.getRange(2, topicCol + 1, out.length, 1).setValues(out);
-  return out.filter(r => r[0] !== '').length;
+  const idCol = formulaIndex_(headerRow, 'ID');
+  const topicCol = formulaIndex_(headerRow, 'Téma');
+  const formula = topicLookup_(ss, formulaIndex_(headerRow, 'Kód_tématu'));
+  return { ws, lastRow, idCol, topicCol, formula };
 }
 
-function refreshStatistiky_(ss) {
+function repairHodnoceniFormulas_(ss, precomputedPlan) {
+  const plan = precomputedPlan !== undefined ? precomputedPlan : hodnoceniFormulaPlan_(ss);
+  if (!plan) return 0;
+  const { ws, lastRow, idCol, topicCol, formula } = plan;
+  const ids = ws.getRange(2, idCol + 1, lastRow - 1, 1).getValues();
+  // Never clear a partially completed row or rewrite a user's formula in a gap.
+  let count = 0, batch = [];
+  for (let i = 0; i <= ids.length; i++) {
+    if (i < ids.length && String(ids[i][0] ?? '').trim()) {
+      batch.push([formula(i + 2)]);
+    } else if (batch.length) {
+      ws.getRange(i + 2 - batch.length, topicCol + 1, batch.length, 1).setValues(batch);
+      count += batch.length;
+      batch = [];
+    }
+  }
+  return count;
+}
+
+function statistikyPlan_(ss) {
   const ws = ss.getSheetByName(SHEETS.statistiky);
-  if (!ws) return;
+  if (!ws) return null;
+  const katalogHeaders = formulaHeaders_(ss, 'katalog');
+  ['Kód', 'Téma', 'Oblast', 'Aktivní'].forEach(h => formulaIndex_(katalogHeaders, h));
+  const ratings = formulaHeaders_(ss, 'hodnoceni');
+  const problems = formulaHeaders_(ss, 'problemy');
+  function range(sheet, headers, field) {
+    const col = formulaColumn_(formulaIndex_(headers, field));
+    return "'" + sheet + "'!$" + col + "$2:$" + col + "$" + CALC_MAX_ROWS;
+  }
+  return {
+    ws,
+    s: formulaSep_(ss),
+    code: range(SHEETS.hodnoceni, ratings, 'Kód_tématu'),
+    score: range(SHEETS.hodnoceni, ratings, 'Známka'),
+    context: range(SHEETS.hodnoceni, ratings, 'Situace'),
+    problem: range(SHEETS.problemy, problems, 'Kód_tématu'),
+    status: range(SHEETS.problemy, problems, 'Stav'),
+  };
+}
+
+function refreshStatistiky_(ss, precomputedPlan) {
+  const plan = precomputedPlan !== undefined ? precomputedPlan : statistikyPlan_(ss);
+  if (!plan) return;
+  const { ws, s, code, score, context, problem, status } = plan;
   const katalog = readSheetObjects_(ss, SHEETS.katalog, HEADERS.katalog).filter(k => String(k.Aktivní || '').trim().toLowerCase() !== 'ne');
-  const endR = CALC_MAX_ROWS;
-  const s = formulaSep_(ss);
 
   const lastRow = ws.getLastRow();
   if (lastRow >= 10) {
@@ -1826,15 +1965,17 @@ function refreshStatistiky_(ss) {
   if (!katalog.length) return;
 
   const rows = katalog.map((k, idx) => {
-    const r = 10 + idx;
+    const key = 'A' + (10 + idx);
+    const average = kind => '=IFERROR(ROUND(AVERAGEIFS(' + [score, code, key, context, '"' + kind + '"'].join(s) + ')' + s + '2)' + s + '"")';
+    const count = state => 'COUNTIFS(' + [problem, key, status, '"' + state + '"'].join(s) + ')';
     return [
       k.Kód,
       k.Téma,
       k.Oblast,
-      '=COUNTIF(\'Hodnocení\'!$D$2:$D$' + endR + s + 'A' + r + ')',
-      '=IFERROR(ROUND(AVERAGEIFS(\'Hodnocení\'!$G$2:$G$' + endR + s + '\'Hodnocení\'!$D$2:$D$' + endR + s + 'A' + r + s + '\'Hodnocení\'!$F$2:$F$' + endR + s + '"Cvičení")' + s + '2)' + s + '"")',
-      '=IFERROR(ROUND(AVERAGEIFS(\'Hodnocení\'!$G$2:$G$' + endR + s + '\'Hodnocení\'!$D$2:$D$' + endR + s + 'A' + r + s + '\'Hodnocení\'!$F$2:$F$' + endR + s + '"Zápas")' + s + '2)' + s + '"")',
-      '=COUNTIFS(\'Problémy\'!$D$2:$D$' + endR + s + 'A' + r + s + '\'Problémy\'!$F$2:$F$' + endR + s + '"Otevřený")+COUNTIFS(\'Problémy\'!$D$2:$D$' + endR + s + 'A' + r + s + '\'Problémy\'!$F$2:$F$' + endR + s + '"Řeší se")',
+      '=COUNTIF(' + code + s + key + ')',
+      average('Cvičení'),
+      average('Zápas'),
+      '=' + count('Otevřený') + '+' + count('Řeší se'),
     ];
   });
   ws.getRange(10, 1, rows.length, 7).setValues(rows);
@@ -1842,9 +1983,13 @@ function refreshStatistiky_(ss) {
 
 function computeVolnaId_(ss) {
   const maxByPrefix = { P: 0, TR: 0, H: 0, PR: 0 };
-  const scan = (sheetName, colIndex) => {
+  const scan = sheetName => {
     const ws = ss.getSheetByName(sheetName);
     if (!ws || ws.getLastRow() < 2) return;
+    const lastCol = ws.getLastColumn();
+    if (lastCol < 1) return;
+    const headerRow = ws.getRange(1, 1, 1, lastCol).getValues()[0].map(c => String(c || '').trim());
+    const colIndex = formulaIndex_(headerRow, 'ID') + 1;
     const vals = ws.getRange(2, colIndex, ws.getLastRow() - 1, 1).getValues();
     vals.forEach(r => {
       const s = String(r[0] || '').trim().toUpperCase();
@@ -1855,12 +2000,12 @@ function computeVolnaId_(ss) {
       else if ((m = s.match(/^H(\d+)$/))) maxByPrefix.H = Math.max(maxByPrefix.H, Number(m[1]));
     });
   };
-  scan(SHEETS.priprava, 1);
-  scan(SHEETS.treninky, 1);
-  scan(SHEETS.hodnoceni, 1);
-  scan(SHEETS.problemy, 1);
-  scan(SHEETS.nove, 3);
-  scan(SHEETS.archiv, 3);
+  scan(SHEETS.priprava);
+  scan(SHEETS.treninky);
+  scan(SHEETS.hodnoceni);
+  scan(SHEETS.problemy);
+  scan(SHEETS.nove);
+  scan(SHEETS.archiv);
 
   const pad = n => String(n).padStart(4, '0');
   return {
