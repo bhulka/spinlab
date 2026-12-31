@@ -301,6 +301,9 @@ function doPost(e) {
 
     const action = body.action || 'ping';
 
+    if ((action === 'ping' || action === 'coach') && props.getProperty(SL_TX)) {
+      return jsonOut_({ok:false,error:'Čeká obnova zápisu. Synchronizuj deník před dalším požadavkem.'});
+    }
     if (action === 'ping') {
       const inbox = readInbox_(ss);
       return jsonOut_({
@@ -632,7 +635,7 @@ function handlePush_(ss, body) {
     if (atomic && (!body.expectedSheetHash || prePushSheetHash !== body.expectedSheetHash)) {
       return {ok:false, conflict:true, currentRevision:curRev, error:'Deník se mezitím změnil.'};
     }
-    const opRes = applyRowOps_(ss, body.ops, { force: Boolean(body.force), atomic });
+    const opRes = applyRowOps_(ss, body.ops, { force: Boolean(body.force), atomic, batchOpId: body.batchOpId });
     if (!opRes.ok) {
       return opRes;
     }
@@ -1068,11 +1071,17 @@ function recordOpLog_(batchOpId, entry) {
   const log = loadOpLog_();
   log[String(batchOpId)] = { revision: entry.revision, idMap: entry.idMap || {}, ts: Date.now() };
   const keys = Object.keys(log);
-  if (keys.length > 25) {
-    keys.sort((a, b) => (log[a].ts || 0) - (log[b].ts || 0));
-    keys.slice(0, keys.length - 25).forEach(k => { delete log[k]; });
+  // A single training can assign a dozen IDs. Bound storage by bytes as well as count.
+  const current = String(batchOpId);
+  const old = keys.filter(k => k !== current).sort((a,b) => log[a].ts - log[b].ts);
+  let serialized = JSON.stringify(log);
+  while (old.length && (old.length >= 25 || encodeURIComponent(serialized).replace(/%../g, 'x').length > 8500)) {
+    delete log[old.shift()];
+    serialized = JSON.stringify(log);
   }
-  PropertiesService.getScriptProperties().setProperty(PROP_OP_LOG, JSON.stringify(log));
+  if (encodeURIComponent(serialized).replace(/%../g, 'x').length <= 8500) {
+    PropertiesService.getScriptProperties().setProperty(PROP_OP_LOG, serialized);
+  }
 }
 
 function getDraftSheet_(ss, createIfMissing) {
@@ -1242,11 +1251,12 @@ function restoreRows_(ss) {
   const marker = props.getProperty(SL_TX);
   if (!marker) return;
   const {revision,count} = JSON.parse(marker);
-  if (getRevision_() === revision) {
-    let encoded = '';
+  let encoded = '';
     for (let i=0;i<count;i++) encoded += props.getProperty(SL_TX+'_'+i);
     const bytes = Utilities.base64Decode(encoded);
-    const rows = JSON.parse(Utilities.ungzip(Utilities.newBlob(bytes,'application/x-gzip','rows.gz')).getDataAsString('UTF-8'));
+    const tx = JSON.parse(Utilities.ungzip(Utilities.newBlob(bytes,'application/x-gzip','rows.gz')).getDataAsString('UTF-8'));
+  const rows = Array.isArray(tx) ? tx : tx.parts;
+  if (getRevision_() === revision) {
     for (const part of rows.reverse()) {
       const range = ss.getSheetByName(part.sheet).getRange(part.row,part.col,1,part.before.length);
       const now = encodedCells_(range);
@@ -1259,11 +1269,23 @@ function restoreRows_(ss) {
       range.setValues([storedCells_(part.before)]);
     }
     SpreadsheetApp.flush();
+  } else if (getRevision_() === revision + 1 && !Array.isArray(tx)) {
+    // The data committed. Repair metadata if execution stopped between the
+    // revision change and acknowledgement. These writes are safe to repeat.
+    if (tx.batchOpId && !lookupOpLog_(tx.batchOpId)) {
+      saveRecordHashes_(computeCanonicalHashes_(readAllCanonical_(ss)));
+      recordOpLog_(tx.batchOpId,{revision:revision+1,idMap:tx.idMap});
+    }
+    for (const [sheet,row,col] of tx.percent) {
+      ss.getSheetByName(sheet).getRange(row,col,1,1).setNumberFormat('0%');
+    }
+    if (Object.keys(tx.drafts).length) recordDraftIds_(ss,tx.drafts);
   }
   endRows_(props,count);
 }
 
-function atomicRows_(ss, states, ops) {
+function atomicRows_(ss, states, ops, batchOpId, idMap) {
+  const drafts = {}, percent = [];
   const parts = [], seen = new Set(), last = {};
   for (const o of ops) {
     if (o.skipWrite) continue;
@@ -1276,7 +1298,11 @@ function atomicRows_(ss, states, ops) {
     if (!last[o.table]) last[o.table] = ws.getLastRow();
     const row = existing ? existing.rowNum : ++last[o.table];
     const draft = !existing && meta.prefix && effectiveDraftKeyForAppend_(o);
-    if (draft) ensureDraftIdColumn_(st);
+    if (draft) {
+      ensureDraftIdColumn_(st);
+      drafts[draft]={table:o.table,id:o.finalId,hash:hashRecord_(o.table,o.row)};
+    }
+    if (meta.percentCol) percent.push([meta.sheet,row,st.colPositions[meta.percentCol-1]+1]);
     const cells = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, null, o.row, row, meta);
     const edits = [];
     st.colPositions.forEach((col,i)=>{
@@ -1302,7 +1328,7 @@ function atomicRows_(ss, states, ops) {
   const range = part => ss.getSheetByName(part.sheet).getRange(part.row,part.col,1,part.after.length);
   for (const part of parts) part.before = encodedCells_(range(part));
   const props = PropertiesService.getScriptProperties();
-  const raw = Utilities.newBlob(JSON.stringify(parts),'application/json','rows.json');
+  const raw = Utilities.newBlob(JSON.stringify({parts,batchOpId,idMap,percent,drafts}),'application/json','rows.json');
   const chunks = Utilities.base64Encode(Utilities.gzip(raw).getBytes()).match(/.{1,8000}/g);
   if (chunks.length>24) throw Error('Rozděl změny na menší části.');
   try {
@@ -1497,7 +1523,7 @@ function applyRowOps_(ss, rawOps, opts) {
   }
 
   if (opts.atomic) {
-    atomicRows_(ss, tableState, ops);
+    atomicRows_(ss, tableState, ops, opts.batchOpId, idMap);
     return {ok:true, idMap, hadDraftMatch, katalogChanged:!!tableState.katalog};
   }
 

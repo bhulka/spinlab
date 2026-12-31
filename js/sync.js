@@ -126,27 +126,18 @@ function mergeTwoObjectsThreeWay(baseObj, localObj, remoteObj, ignoreFields, met
   return { merged, conflicts, tookLocal };
 }
 
-/**
- * Safely merges `localState` and `remoteState`:
- * - Local draft IDs (`L-TR-...`, `L-H-...`, `L-PR-...`, `L-P-...`) are ALWAYS preserved as brand-new creates
- *   to be minted into canonical IDs by the server.
- * - `sameSheetRestore` (older backup of the same sheet, undo, or local clear) preserves all newer remote rows
- *   and keeps remote identity on matching canonical IDs (NEVER duplicating TR0007 or H0015!).
- * - `unionOnly` (first-ever connection with pre-existing offline canonical IDs) reallocates colliding IDs cleanly
- *   with two-pass cross-reference rewriting.
- * - Normal sync uses field-level 3-way merge (`baseSnapshot`) or server `lastWrittenHashes`.
- * - Without a shared `baseSnapshot` containing a record, absence in `local` NEVER deletes it from `remote`.
- */
-function distinguishExercises(source, remote) {
+// Reallocate independent custom exercises before merging their parent records.
+function distinguishExercises(source, remote, base) {
   const local = structuredClone(source);
   const key = id => String(id).trim().toUpperCase();
+  const known = new Set((base?.blocks || []).map(b => key(b.id)));
   const byId = new Map(remote.blocks.map(b => [key(b.id), b]));
   const used = new Set([...byId.keys(), ...local.blocks.map(b => key(b.id))]);
   const mapped = new Map();
   let n = 1;
   for (const b of local.blocks) {
     const other = byId.get(key(b.id));
-    if (!other || !(b.custom || other.custom)) continue;
+    if (!other || known.has(key(b.id)) || !(b.custom || other.custom)) continue;
     const comparable = x => stateToSheetPayload({ ...source, blocks: [x], customPlans: [] }).plany[0];
     if (JSON.stringify(comparable(b)) === JSON.stringify(comparable(other))) continue;
     let id;
@@ -155,7 +146,7 @@ function distinguishExercises(source, remote) {
     used.add(id);
     b.id = id;
   }
-  if (!mapped.size) return local;
+  if (!mapped.size && base) return local;
   const remap = id => mapped.get(key(id)) || id;
   for (const p of local.problems) p.drills = (p.drills || []).map(remap);
   for (const p of local.prepared) p.blockIds = (p.blockIds || []).map(remap);
@@ -166,10 +157,14 @@ function distinguishExercises(source, remote) {
   for (const p of local.customPlans) {
     const changed = (p.list || []).some(x => remap(x.id) !== x.id);
     for (const x of p.list || []) x.id = remap(x.id);
-    if (changed && remote.customPlans.some(x => x.id === p.id)) {
+    const other = remote.customPlans.find(x => x.id === p.id);
+    if (other && (changed || (!base && !recordsEqual(p,other)))) {
+      const oldId = p.id;
       let i = 1;
       while ([...local.customPlans, ...remote.customPlans].some(x => x.id === 'm' + i)) i++;
       p.id = 'm' + i;
+      if (local.currentPlan === oldId) local.currentPlan = p.id;
+      if (local.active?.planId === oldId) local.active.planId = p.id;
     }
   }
   local.marks = (local.marks || []).map(remap);
@@ -184,11 +179,13 @@ export function mergeStatesThreeWay(localState, remoteState, {
   unionOnly = false,
   sameSheetRestore = false,
 } = {}) {
-  if (unionOnly) localState = distinguishExercises(localState, remoteState);
+  const independentBlocks = unionOnly || (!sameSheetRestore && Array.isArray(baseSnapshot?.blocks));
+  if (independentBlocks) localState = distinguishExercises(localState, remoteState, unionOnly ? null : baseSnapshot);
   const merged = structuredClone(remoteState);
-  if (unionOnly) {
+  if (independentBlocks) {
     merged.marks = localState.marks;
     merged.active = localState.active;
+    merged.currentPlan = localState.currentPlan;
   }
   const fieldConflicts = [];
   let needsPush = false;
@@ -593,7 +590,7 @@ export async function syncWithSheet(state, { forcePush = false, allowRevisionMer
           }
         : {
             token,
-            action: pullRes.capabilities?.atomicRows && safeOps.length > 1 && safeOps.some(o => o.table === 'plany') &&
+            action: pullRes.capabilities?.atomicRows && safeOps.length > 1 &&
               safeOps.every(o => o.op === 'create' || (o.op === 'update' && o.expectedRowHash)) ? 'pushAtomic' : 'push',
             baseRevision: pullRes.revision,
             expectedSheetHash: currentSheetHash,

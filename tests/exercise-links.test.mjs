@@ -37,3 +37,12 @@ test('Two edits to the same training note still require a decision',()=>{
   assert.ok(merge.fieldConflicts.some(c=>c.id===local.trainings[0].id && c.field==='notes'));
 });
 
+test('Dvě zařízení přidají různé V-01 od společné revize',()=>{
+ const local=createEmptyState(true), remote=structuredClone(local), baseSnapshot=extractCanonicalSnapshot(local);
+ for(const [s,name] of [[local,'BH'],[remote,'FH']]){
+   s.blocks.push({id:'V-01',plan:'VLASTNI',name,custom:true,active:true,minutes:10});
+ }
+ const hashes=computePayloadHashes(stateToSheetPayload(remote));
+ const {mergedState,fieldConflicts}=mergeStatesThreeWay(local,remote,{baseSnapshot,lastWrittenHashes:hashes,currentHashes:hashes});
+ assert.ok(fieldConflicts.length>0 || (mergedState.blocks.some(x=>x.name==='FH')&&mergedState.blocks.some(x=>x.name==='BH')));
+});
