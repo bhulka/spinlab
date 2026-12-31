@@ -12,7 +12,7 @@
  */
 
 const API_VERSION = 3;
-const API_CAPABILITIES = { rowOps: true, serverIds: true, coach: true };
+const API_CAPABILITIES = { rowOps: true, serverIds: true, coach: true, atomicRows: typeof Utilities !== 'undefined' && typeof Utilities.gzip === 'function' && typeof SpreadsheetApp.flush === 'function' };
 const PROP_TOKEN = 'SPINLAB_SECRET_TOKEN';
 const PROP_REV = 'SPINLAB_REVISION';
 const PROP_HASH_COUNT = 'SPINLAB_HASH_CHUNKS';
@@ -317,9 +317,7 @@ function doPost(e) {
       });
     }
 
-    if (action === 'pull') {
-      return jsonOut_(handlePull_(ss));
-    }
+    // Reads and writes share the lock. Never expose a partially written batch.
 
     if (action === 'coach') {
       return jsonOut_(handleCoach_(ss, body, props));
@@ -331,6 +329,20 @@ function doPost(e) {
     }
 
     try {
+      if (props.getProperty(SL_TX)) restoreRows_(ss);
+      if (action === 'pull') return jsonOut_(handlePull_(ss));
+      if (action === 'pushAtomic') {
+        if (!API_CAPABILITIES.atomicRows || body.force || !Array.isArray(body.ops) || !body.ops.length ||
+            body.ops.some(o => !o || !Object.prototype.hasOwnProperty.call(TABLE_META, o.table) ||
+              !['create','update'].includes(o.op) || !o.row || !o.id || (o.op === 'update' && !o.expectedRowHash))) {
+          return jsonOut_({ok:false, error:'Zkontroluj položky souhrnu.'});
+        }
+        try {
+          return jsonOut_(handlePush_(ss, body));
+        } finally {
+          restoreRows_(ss);
+        }
+      }
       if (action === 'push') {
         return jsonOut_(handlePush_(ss, body));
       }
@@ -616,7 +628,11 @@ function handlePush_(ss, body) {
   let hadDraftMatch = false;
 
   if (Array.isArray(body.ops)) {
-    const opRes = applyRowOps_(ss, body.ops, { force: Boolean(body.force) });
+    const atomic = body.action === 'pushAtomic';
+    if (atomic && (!body.expectedSheetHash || prePushSheetHash !== body.expectedSheetHash)) {
+      return {ok:false, conflict:true, currentRevision:curRev, error:'Deník se mezitím změnil.'};
+    }
+    const opRes = applyRowOps_(ss, body.ops, { force: Boolean(body.force), atomic });
     if (!opRes.ok) {
       return opRes;
     }
@@ -1203,6 +1219,103 @@ function inspectTableRows_(ss, tableKey) {
   return { ws: ws, meta: meta, lastCol: lastCol, colPositions: colPositions, draftColIdx: draftColIdx, byId: byId, byDraftId: byDraftId };
 }
 
+// The bound script keeps @OnlyCurrentDoc. Under the script lock, persist a
+// before-image of affected ranges until the revision becomes the commit point.
+// A timeout leaves the marker in place for recovery by the next locked call.
+const SL_TX = 'SPINLAB_PENDING_ROWS';
+function encodedCells_(range) {
+  const values = range.getValues()[0];
+  const formulas = range.getFormulas ? range.getFormulas()[0] : [];
+  return values.map((v,i) => formulas[i] ? {formula:formulas[i]} :
+    v instanceof Date ? {date:v.getTime()} : v);
+}
+function storedCells_(values) {
+  return values.map(v => v && typeof v === 'object' ?
+    (v.formula || new Date(v.date)) : typeof v === 'string' && v.startsWith('=') ? "'" + v : v);
+}
+function endRows_(props, count) {
+  props.deleteProperty(SL_TX);
+  for (let i=0;i<count;i++) props.deleteProperty(SL_TX+'_'+i);
+}
+function restoreRows_(ss) {
+  const props = PropertiesService.getScriptProperties();
+  const marker = props.getProperty(SL_TX);
+  if (!marker) return;
+  const {revision,count} = JSON.parse(marker);
+  if (getRevision_() === revision) {
+    let encoded = '';
+    for (let i=0;i<count;i++) encoded += props.getProperty(SL_TX+'_'+i);
+    const bytes = Utilities.base64Decode(encoded);
+    const rows = JSON.parse(Utilities.ungzip(Utilities.newBlob(bytes,'application/x-gzip','rows.gz')).getDataAsString('UTF-8'));
+    for (const part of rows.reverse()) {
+      const range = ss.getSheetByName(part.sheet).getRange(part.row,part.col,1,part.before.length);
+      const now = encodedCells_(range);
+      const normal = v => v?.formula || (v?.date != null ? formatCell_(new Date(v.date),ss.getSpreadsheetTimeZone()) : String(v ?? ''));
+      const same = (v,w) => normal(v) === normal(w);
+      if (JSON.stringify(now) === JSON.stringify(part.before)) continue;
+      if (!now.every((v,i)=>same(v,part.after[i]) || same(v,part.before[i]))) {
+        throw Error('Obnova pozastavena. Zkontroluj ruční změnu v listu '+part.sheet+', řádek '+part.row+'.');
+      }
+      range.setValues([storedCells_(part.before)]);
+    }
+    SpreadsheetApp.flush();
+  }
+  endRows_(props,count);
+}
+
+function atomicRows_(ss, states, ops) {
+  const parts = [], seen = new Set(), last = {};
+  for (const o of ops) {
+    if (o.skipWrite) continue;
+    const st = states[o.table], ws = st.ws, meta = st.meta;
+    const existing = st.byId[o.finalId], key = o.table+':'+o.finalId;
+    if (seen.has(key) || !o.finalId || Boolean(existing) !== (o.op === 'update')) {
+      throw Error('Duplicitní nebo neplatný řádek souhrnu.');
+    }
+    seen.add(key);
+    if (!last[o.table]) last[o.table] = ws.getLastRow();
+    const row = existing ? existing.rowNum : ++last[o.table];
+    const draft = !existing && meta.prefix && effectiveDraftKeyForAppend_(o);
+    if (draft) ensureDraftIdColumn_(st);
+    const cells = buildSheetRow_(meta.headers, st.colPositions, st.lastCol, null, o.row, row, meta);
+    const edits = [];
+    st.colPositions.forEach((col,i)=>{
+      const field = meta.headers[i];
+      if (existing && (meta.topicLookupCol === i+1 || String(existing.obj[field] ?? '') === String(o.row[field] ?? ''))) return;
+      let v = cells[col];
+      if (['Minuty','Známka','Pořadí'].includes(field) && /^\d+$/.test(String(v))) v = Number(v);
+      if (meta.topicLookupCol === i+1) v = {formula:v};
+      edits.push([col,v]);
+    });
+    if (draft) edits.push([st.draftColIdx,encodeDraftCell_(draft,hashRecord_(o.table,o.row))]);
+    edits.sort((a,b)=>a[0]-b[0]);
+    let part;
+    for (const [col,v] of edits) {
+      if (!part || part.col+part.after.length !== col+1) {
+        part = {sheet:meta.sheet,row,col:col+1,after:[]};
+        parts.push(part);
+      }
+      part.after.push(v);
+    }
+  }
+  if (!parts.length) return;
+  const range = part => ss.getSheetByName(part.sheet).getRange(part.row,part.col,1,part.after.length);
+  for (const part of parts) part.before = encodedCells_(range(part));
+  const props = PropertiesService.getScriptProperties();
+  const raw = Utilities.newBlob(JSON.stringify(parts),'application/json','rows.json');
+  const chunks = Utilities.base64Encode(Utilities.gzip(raw).getBytes()).match(/.{1,8000}/g);
+  if (chunks.length>24) throw Error('Rozděl změny na menší části.');
+  try {
+    chunks.forEach((v,i)=>props.setProperty(SL_TX+'_'+i,v));
+    props.setProperty(SL_TX,JSON.stringify({revision:getRevision_(),count:chunks.length}));
+  } catch(e) {
+    endRows_(props,chunks.length);
+    throw e;
+  }
+  for (const part of parts) range(part).setValues([storedCells_(part.after)]);
+  SpreadsheetApp.flush();
+}
+
 function applyRowOps_(ss, rawOps, opts) {
   opts = opts || {};
   const draftKeys = opts.draftKeys || {};
@@ -1381,6 +1494,11 @@ function applyRowOps_(ss, rawOps, opts) {
       o.skipWrite = false;
       o.updateDraftHash = incomingHash;
     }
+  }
+
+  if (opts.atomic) {
+    atomicRows_(ss, tableState, ops);
+    return {ok:true, idMap, hadDraftMatch, katalogChanged:!!tableState.katalog};
   }
 
   // Phase 4: Execute targeted row-level writes (NEVER calls clearContent on confirmed rows!)
@@ -1594,7 +1712,7 @@ function writeTable_(ss, sheetName, headers, records, opts) {
 function refreshStatistiky_(ss) {
   const ws = ss.getSheetByName(SHEETS.statistiky);
   if (!ws) return;
-  const katalog = readSheetObjects_(ss, SHEETS.katalog, HEADERS.katalog).filter(k => k.Aktivní !== 'Ne');
+  const katalog = readSheetObjects_(ss, SHEETS.katalog, HEADERS.katalog).filter(k => String(k.Aktivní || '').trim().toLowerCase() !== 'ne');
   const endR = CALC_MAX_ROWS;
 
   const lastRow = ws.getLastRow();
@@ -2092,6 +2210,7 @@ function spinlabHlasNacti_() {
   return json;
 }
 function spinlabHlasUloz_(p) {
+  if (typeof restoreRows_ === 'function' && API_CAPABILITIES.atomicRows) restoreRows_(SpreadsheetApp.getActiveSpreadsheet());
   const json = spinlabHlasNacti_();
   const packed = Utilities.base64Encode(Utilities.gzip(Utilities.newBlob(json,'application/json','data.json')).getBytes());
   if (packed.length > 200000) throw Error('Překročena velikost hlasového přehledu.');

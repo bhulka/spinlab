@@ -678,6 +678,8 @@ function handleAction(cmd) {
     case 'startprep': {
       const pr = S.prepared.find(p => p.id === v);
       if (!pr) break;
+      if ((pr.blockIds || []).some(id => !getBlockById(S, id) || getBlockById(S, id).active === false) ||
+          (!pr.blockIds?.length && !pr.sparringHint)) return toast('Doplň cvičení nebo pokyny v přípravě.');
       let list = (pr.blockIds || []).map(id => {
         const blk = getBlockById(S, id);
         if (!blk) return null;
@@ -938,8 +940,8 @@ function handleAction(cmd) {
       openDialog(renderBlockEditorModal(S, draftBlock, draftBlockIsNew, blockProblemId));
       break;
     case 'saveblock': {
-      const cleanId = (draftBlock.id || '').trim().toUpperCase();
-      if (!cleanId || !/^[A-Z0-9_-]{2,14}$/.test(cleanId)) return toast('ID bloku musí mít 2–14 znaků (písmena, čísla, pomlčka).');
+      const cleanId = draftBlockIsNew ? draftBlock.id.trim().toUpperCase() : draftBlock.id;
+      if (!cleanId || !/^[A-Z0-9_-]{2,14}$/i.test(cleanId)) return toast('ID bloku musí mít 2–14 znaků (písmena, čísla, pomlčka).');
       if (!draftBlock.name.trim()) return toast('Zadej název cvičení.');
       if (draftBlockIsNew && S.blocks.some(b => b.id.toUpperCase() === cleanId)) {
         return toast(`ID bloku ${cleanId} už existuje.`);
@@ -957,7 +959,7 @@ function handleAction(cmd) {
         priority: Number(draftBlock.priority) || 0,
         route: routeClean.length ? routeClean : null,
         custom: !isBuiltIn,
-        active: true,
+        active: draftBlock.active !== false,
       };
       if (draftBlockIsNew && blockProblemId) {
         const pr = S.problems.find(p => p.id === blockProblemId);
@@ -977,15 +979,24 @@ function handleAction(cmd) {
       break;
     }
     case 'delblock':
-      confirmAsk(`Smazat vlastní cvičení ${v}?`, `yesblock:${v}`);
+      confirmAsk(`Archivovat cvičení ${v}? Zůstane v historii. Z doporučení, sestav a plánovaných příprav ho odeberu.`, `yesblock:${v}`);
       break;
-    case 'yesblock':
-      S.blocks = S.blocks.filter(b => b.id !== v);
+    case 'yesblock': {
+      const block = S.blocks.find(b => b.id === v && b.custom);
+      if (!block) break;
+      block.active = false;
+      S.marks = (S.marks || []).filter(id => id !== v);
+      for (const p of S.problems) p.drills = (p.drills || []).filter(id => id !== v);
+      for (const p of S.prepared) {
+        if (p.status === 'Naplánovaný' && !p.trainingId) p.blockIds = (p.blockIds || []).filter(id => id !== v);
+      }
+      for (const p of S.customPlans) p.list = (p.list || []).filter(x => x.id !== v);
       persist(true);
       closeModal();
       render();
-      toast(`Cvičení ${v} smazáno.`);
+      toast('Cvičení ' + v + ' archivováno.');
       break;
+    }
     case 'newtopic':
       openDialog(renderTopicEditorModal(S));
       break;

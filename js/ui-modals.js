@@ -89,7 +89,7 @@ export function renderBlockEditorModal(S, draftBlock, isNew, problemId = '') {
           </div>
         </div>`).join('')}
       </div>
-      ${!isNew && draftBlock.custom ? btn(`delblock:${draftBlock.id}`, 'Smazat vlastní cvičení', 'link danger') : ''}`,
+      ${!isNew && draftBlock.custom ? btn(`delblock:${draftBlock.id}`, 'Archivovat vlastní cvičení', 'link danger') : ''}`,
     foot: btn('close', 'Zrušit') + btn('saveblock', 'Uložit cvičení', 'btn primary', 'check'),
   };
 }
@@ -303,6 +303,9 @@ export function renderTrainingDetailModal(S, trId) {
       ${linkedProblems.length ? `<div class="split stack smallspace"><h3>Související problémy</h3>${linkedProblems.map(p =>
         btn(`editprob:${p.id}`, `<span class="grow"><strong>${esc(p.id)} · ${esc(p.finding)}</strong><span class="sm">Stav: ${esc(p.status)}</span></span>`, 'card itemrow')
       ).join('')}</div>` : ''}
+      ${Array.isArray(tr.played) && tr.played.length ? '<div class="split"><b>Odehraná cvičení</b>' + tr.played.map(x =>
+        '<div class="break">' + esc(x?.name || getBlockById(S, x?.id)?.name || x?.id || 'Cvičení') +
+        (x?.actual ? ' · ' + esc(x.actual) + ' min' : '') + (x?.note ? ' · ' + esc(x.note) : '') + '</div>').join('') + '</div>' : ''}
       ${tr.notes ? `<div class="split break">${esc(tr.notes)}</div>` : ''}
       <div class="split chips">${btn(`newblockfromtr:${tr.id}`, 'Vytvořit cvičení', 'mini', 'racket')}${btn(`newprobfromtr:${tr.id}`, 'Založit problém z tohoto tréninku', 'mini', 'flag')}</div>`,
     foot: btn(`delete:${tr.id}`, 'Smazat', 'btn danger') + btn(`edit:${tr.id}`, 'Upravit', 'btn primary', 'edit'),
@@ -491,7 +494,7 @@ export function renderSettingsModal(S) {
         </div>
         <p class="meta">Vyčištění lokální kopie nemaže historii v Google Tabulce (při další synchronizaci se sloučí bez ztráty dat).</p>
       </div>
-      <div class="meta">SpinLab PWA · verze 2.5.1 · ChatGPT</div>`,
+      <div class="meta">SpinLab PWA · verze 2.6.0 · ChatGPT</div>`,
     foot: btn('close', 'Zavřít'),
   };
 }

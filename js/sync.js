@@ -137,6 +137,46 @@ function mergeTwoObjectsThreeWay(baseObj, localObj, remoteObj, ignoreFields, met
  * - Normal sync uses field-level 3-way merge (`baseSnapshot`) or server `lastWrittenHashes`.
  * - Without a shared `baseSnapshot` containing a record, absence in `local` NEVER deletes it from `remote`.
  */
+function distinguishExercises(source, remote) {
+  const local = structuredClone(source);
+  const key = id => String(id).trim().toUpperCase();
+  const byId = new Map(remote.blocks.map(b => [key(b.id), b]));
+  const used = new Set([...byId.keys(), ...local.blocks.map(b => key(b.id))]);
+  const mapped = new Map();
+  let n = 1;
+  for (const b of local.blocks) {
+    const other = byId.get(key(b.id));
+    if (!other || !(b.custom || other.custom)) continue;
+    const comparable = x => stateToSheetPayload({ ...source, blocks: [x], customPlans: [] }).plany[0];
+    if (JSON.stringify(comparable(b)) === JSON.stringify(comparable(other))) continue;
+    let id;
+    do { id = 'V-' + String(n++).padStart(2, '0'); } while (used.has(id));
+    mapped.set(key(b.id), id);
+    used.add(id);
+    b.id = id;
+  }
+  if (!mapped.size) return local;
+  const remap = id => mapped.get(key(id)) || id;
+  for (const p of local.problems) p.drills = (p.drills || []).map(remap);
+  for (const p of local.prepared) p.blockIds = (p.blockIds || []).map(remap);
+  for (const t of local.trainings) {
+    for (const item of t.played || []) if (item?.id) item.id = remap(item.id);
+    for (const count of t.counts || []) if (Array.isArray(count)) count[0] = remap(count[0]);
+  }
+  for (const p of local.customPlans) {
+    const changed = (p.list || []).some(x => remap(x.id) !== x.id);
+    for (const x of p.list || []) x.id = remap(x.id);
+    if (changed && remote.customPlans.some(x => x.id === p.id)) {
+      let i = 1;
+      while ([...local.customPlans, ...remote.customPlans].some(x => x.id === 'm' + i)) i++;
+      p.id = 'm' + i;
+    }
+  }
+  local.marks = (local.marks || []).map(remap);
+  for (const x of local.active?.list || []) x.id = remap(x.id);
+  return local;
+}
+
 export function mergeStatesThreeWay(localState, remoteState, {
   baseSnapshot = null,
   lastWrittenHashes = null,
@@ -144,7 +184,12 @@ export function mergeStatesThreeWay(localState, remoteState, {
   unionOnly = false,
   sameSheetRestore = false,
 } = {}) {
+  if (unionOnly) localState = distinguishExercises(localState, remoteState);
   const merged = structuredClone(remoteState);
+  if (unionOnly) {
+    merged.marks = localState.marks;
+    merged.active = localState.active;
+  }
   const fieldConflicts = [];
   let needsPush = false;
 
@@ -425,7 +470,9 @@ export async function syncWithSheet(state, { forcePush = false, allowRevisionMer
   const isSameSheetRestore = state.sync.restoreMode === 'same-sheet';
   const isExternalUnion = !isSameSheetRestore && (isFirstConnect || Boolean(state.sync.localCleared));
 
-  if (!forcePush && !allowRevisionMerge && state.sync.dirty && !isExternalUnion && !isSameSheetRestore && pullRes.revision !== state.sync.revision) {
+  const sharedBase = state.sync.sheetId && state.sync.sheetId === pullRes.sheetId &&
+    COLLECTIONS.every(c => Array.isArray(state.sync.baseSnapshot?.[c.stateKey]));
+  if (!forcePush && !allowRevisionMerge && !sharedBase && state.sync.dirty && !isExternalUnion && !isSameSheetRestore && pullRes.revision !== state.sync.revision) {
     return {
       conflict: true,
       currentRevision: pullRes.revision,
@@ -546,7 +593,8 @@ export async function syncWithSheet(state, { forcePush = false, allowRevisionMer
           }
         : {
             token,
-            action: 'push',
+            action: pullRes.capabilities?.atomicRows && safeOps.length > 1 && safeOps.some(o => o.table === 'plany') &&
+              safeOps.every(o => o.op === 'create' || (o.op === 'update' && o.expectedRowHash)) ? 'pushAtomic' : 'push',
             baseRevision: pullRes.revision,
             expectedSheetHash: currentSheetHash,
             batchOpId: makeDeterministicBatchOpId(pullRes.revision, safeOps),

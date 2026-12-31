@@ -724,10 +724,11 @@ export function validateCanonicalPayload(payload) {
   }
 
   // Cross-sheet referential integrity check (catches orphaned ratings/problems/preparations after manual row deletes in Sheets)
-  const validTrIds = new Set((d.treninky || []).map(t => String(t.ID || '').trim()).filter(Boolean));
+  const validTrIds = new Map((d.treninky || []).map(t => [String(t.ID || '').trim().toUpperCase(), t.ID]));
   if (Array.isArray(d.hodnoceni)) {
     for (const r of d.hodnoceni) {
-      const trRef = String(r.ID_tréninku || '').trim();
+      const trRef = String(r.ID_tréninku || '').trim().toUpperCase();
+      if (trRef && validTrIds.has(trRef)) r.ID_tréninku = validTrIds.get(trRef);
       if (trRef && !validTrIds.has(trRef)) {
         issues.push({
           sheet: 'Hodnocení',
@@ -741,7 +742,8 @@ export function validateCanonicalPayload(payload) {
   }
   if (Array.isArray(d.problemy)) {
     for (const r of d.problemy) {
-      const trRef = String(r.První_trénink || '').trim();
+      const trRef = String(r.První_trénink || '').trim().toUpperCase();
+      if (trRef && validTrIds.has(trRef)) r.První_trénink = validTrIds.get(trRef);
       if (trRef && !validTrIds.has(trRef)) {
         issues.push({
           sheet: 'Problémy',

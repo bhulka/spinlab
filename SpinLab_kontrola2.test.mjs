@@ -194,10 +194,10 @@ test('15 • Volba smazání hodnocení při souběžné editaci má být respek
   u.click('fc:0:local');u.click('applyfc');await tick();
   assert.equal(!!rg(a),false,'Po výběru Mobil (smazáno) zůstal řádek H0015 v sešitu.');
 });
-test('16 • Zkusit sloučit změny při rozdílné revizi nevytvoří druhou kopii tréninku',async t=>{
+test('16 • Automatické sloučení změn při rozdílné revizi nevytvoří druhou kopii tréninku',async t=>{
   const a=simulate(t),s=await pair();setMinutes(s);rt(a)[10]='Změna na druhé straně';a.ctx.bumpRevision_();
-  const u=await ui(t,s);u.click('sync');await tick();assert.match(u.modal(),/Zkusit sloučit/);
-  u.click('safemerge');await tick();
+  const u=await ui(t,s);u.click('sync');await tick();assert.doesNotMatch(u.modal(),/Zkusit sloučit/);
+  assert.equal(Number(rt(a)[6]),110);assert.equal(rt(a)[10],'Změna na druhé straně');
   const same=a.data['Tréninky'].filter(x=>x[1]==='2026-12-20'&&x[2]==='Dopoledne');
   assert.equal(same.length,1,'Jedno dopoledne uloženo jako '+same.map(x=>x[0]+' '+x[6]+' min'));
 });
