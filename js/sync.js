@@ -1,3 +1,4 @@
+import { BASE_PLANS } from './default-data.js';
 import { reconcileInbox } from './reconcile.js';
 import {
   applyIdMapToState,
@@ -65,10 +66,22 @@ const TABLE_TO_COLLECTION = {
   problemy: { stateKey: 'problems', idKey: 'id' },
 };
 
+function canonicalizeForCompare(v) {
+  if (v === null || v === undefined) return v;
+  if (Array.isArray(v)) return v.map(canonicalizeForCompare);
+  if (typeof v === 'object') {
+    const out = {};
+    for (const k of Object.keys(v).sort()) {
+      out[k] = canonicalizeForCompare(v[k]);
+    }
+    return out;
+  }
+  return v;
+}
+
 function stableVal(v) {
   if (v === null || v === undefined) return '';
-  if (Array.isArray(v)) return JSON.stringify(v);
-  if (typeof v === 'object') return JSON.stringify(v);
+  if (Array.isArray(v) || typeof v === 'object') return JSON.stringify(canonicalizeForCompare(v));
   return String(v);
 }
 
@@ -365,6 +378,13 @@ export function mergeStatesThreeWay(localState, remoteState, {
   }
 
   sortStateCollections(merged);
+  if (
+    merged.currentPlan &&
+    !Object.hasOwn(BASE_PLANS, merged.currentPlan) &&
+    !(merged.customPlans || []).some(p => p.id === merged.currentPlan)
+  ) {
+    merged.currentPlan = 'T1';
+  }
   return { mergedState: merged, fieldConflicts, needsPush };
 }
 

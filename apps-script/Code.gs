@@ -1051,6 +1051,22 @@ function effectiveDraftKeyForAppend_(o) {
   return '';
 }
 
+const OP_LOG_MAX_BYTES = 8500;
+
+function utf8Length_(str) {
+  return encodeURIComponent(String(str === null || str === undefined ? '' : str)).replace(/%../g, 'x').length;
+}
+
+function opLogEntryBytes_(batchOpId, entry) {
+  const single = {};
+  single[String(batchOpId)] = {
+    revision: Number(entry && entry.revision) || 0,
+    idMap: (entry && entry.idMap) || {},
+    ts: Date.now(),
+  };
+  return utf8Length_(JSON.stringify(single));
+}
+
 function loadOpLog_() {
   try {
     const raw = PropertiesService.getScriptProperties().getProperty(PROP_OP_LOG);
@@ -1069,19 +1085,22 @@ function lookupOpLog_(batchOpId) {
 
 function recordOpLog_(batchOpId, entry) {
   const log = loadOpLog_();
-  log[String(batchOpId)] = { revision: entry.revision, idMap: entry.idMap || {}, ts: Date.now() };
+  const current = String(batchOpId);
+  log[current] = { revision: entry.revision, idMap: entry.idMap || {}, ts: Date.now() };
   const keys = Object.keys(log);
   // A single training can assign a dozen IDs. Bound storage by bytes as well as count.
-  const current = String(batchOpId);
-  const old = keys.filter(k => k !== current).sort((a,b) => log[a].ts - log[b].ts);
+  // Entries without `ts` (e.g. manually edited or legacy records) sort as oldest (0).
+  const old = keys.filter(k => k !== current).sort((a, b) => (log[a].ts || 0) - (log[b].ts || 0));
   let serialized = JSON.stringify(log);
-  while (old.length && (old.length >= 25 || encodeURIComponent(serialized).replace(/%../g, 'x').length > 8500)) {
+  while (old.length && (old.length >= 25 || utf8Length_(serialized) > OP_LOG_MAX_BYTES)) {
     delete log[old.shift()];
     serialized = JSON.stringify(log);
   }
-  if (encodeURIComponent(serialized).replace(/%../g, 'x').length <= 8500) {
-    PropertiesService.getScriptProperties().setProperty(PROP_OP_LOG, serialized);
+  if (utf8Length_(serialized) > OP_LOG_MAX_BYTES) {
+    return false;
   }
+  PropertiesService.getScriptProperties().setProperty(PROP_OP_LOG, serialized);
+  return true;
 }
 
 function getDraftSheet_(ss, createIfMissing) {
@@ -1520,6 +1539,15 @@ function applyRowOps_(ss, rawOps, opts) {
       o.skipWrite = false;
       o.updateDraftHash = incomingHash;
     }
+  }
+
+  // Phase 3c: Reject batches whose idMap acknowledgment cannot fit into SPINLAB_OP_LOG
+  // BEFORE mutating any sheet cells or writing SL_TX!
+  if (opts.batchOpId && opLogEntryBytes_(opts.batchOpId, { revision: getRevision_() + 1, idMap: idMap }) > OP_LOG_MAX_BYTES) {
+    return {
+      ok: false,
+      error: 'Dávka změn je příliš velká pro uložení potvrzení operace. Rozděl změny na menší části.',
+    };
   }
 
   if (opts.atomic) {
