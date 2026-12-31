@@ -779,7 +779,7 @@ export function sheetPayloadToState(payload, currentState) {
       title: r.Dlouhodobý_cíl || '',
       codes: String(r.Související_kódy || '').split(/[,;]+/).map(x => x.trim()).filter(Boolean),
       metric: r.Ukazatel_pokroku || '',
-      active: r.Aktivní !== 'Ne',
+      active: String(r.Aktivní || '').trim().toLowerCase() !== 'ne',
       updatedAt: r.Upraveno || '',
     }));
   }
@@ -791,7 +791,7 @@ export function sheetPayloadToState(payload, currentState) {
       name: r.Téma || r.Kód || '',
       desc: r.Kdy_vybrat || '',
       question: r.Otázka_k_hodnocení || '',
-      active: r.Aktivní !== 'Ne',
+      active: String(r.Aktivní || '').trim().toLowerCase() !== 'ne',
     }));
   }
 
@@ -826,7 +826,7 @@ export function sheetPayloadToState(payload, currentState) {
           hint: r.Zadání || '',
           route: safeJsonParse(r.Schéma_JSON, null),
           custom: r.Vlastní === 'Ano',
-          active: r.Aktivní !== 'Ne',
+          active: String(r.Aktivní || '').trim().toLowerCase() !== 'ne',
         });
       }
     }

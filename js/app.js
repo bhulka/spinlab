@@ -54,6 +54,7 @@ let step = -1;
 let draftPlan = null;
 let draftBlock = null;
 let draftBlockIsNew = false;
+let blockProblemId = '';
 let draftPrep = null;
 let draftPrepIsNew = false;
 let draftTraining = null;
@@ -355,7 +356,7 @@ async function resolveReview(index, decision) {
 
   // If connected to Google Sheets and row came from live sheet, commit atomically BEFORE mutating local S
   // and preserve any local edits created in-flight while the network request was waiting!
-  if (!rev.fromTsv && isSyncConfigured(S)) {
+  if (!rev.fromTsv && !rev.fromCoach && isSyncConfigured(S)) {
     const startSeq = localMutationSeq;
     const preReviewLocal = structuredClone(S);
     try {
@@ -876,7 +877,13 @@ function handleAction(cmd) {
       if (dir) byId('viz').querySelector(`[data-dir="${dir}"]`)?.focus({ preventScroll: true });
       break;
     }
+    case 'newblockfromtr':
+    case 'newblockfromprob':
     case 'newblock': {
+      const problem = a === 'newblockfromprob' && S.problems.find(p => p.id === v);
+      const training = a === 'newblockfromtr' && S.trainings.find(tr => tr.id === v);
+      if (a !== 'newblock' && !problem && !training) return toast('Zdroj už není v deníku. Otevři ho znovu.');
+      blockProblemId = problem ? problem.id : '';
       const customNums = S.blocks.map(b => {
         const m = String(b.id).match(/^V-(\d+)$/i);
         return m ? Number(m[1]) : 0;
@@ -899,12 +906,22 @@ function handleAction(cmd) {
         custom: true,
         active: true,
       };
-      openDialog(renderBlockEditorModal(S, draftBlock, true));
+      if (problem) {
+        draftBlock.topicCode = problem.topicCode || '';
+        draftBlock.hint = 'Cíl cvičení – ' + problem.finding + '\n';
+      }
+      if (training) {
+        const codes = [...new Set(S.ratings.filter(r => r.trainingId === training.id && r.topicCode).map(r => r.topicCode))];
+        if (codes.length === 1) draftBlock.topicCode = codes[0];
+        draftBlock.hint = 'Vyzkoušeno na tréninku ' + training.date + (training.partOfDay ? ' (' + training.partOfDay + ')' : '') + '.\n';
+      }
+      openDialog(renderBlockEditorModal(S, draftBlock, true, blockProblemId));
       break;
     }
     case 'editblock': {
       const b = getBlockById(S, v);
       if (!b) break;
+      blockProblemId = '';
       draftBlockIsNew = false;
       draftBlock = structuredClone(b);
       if (!Array.isArray(draftBlock.route)) draftBlock.route = [];
@@ -914,11 +931,11 @@ function handleAction(cmd) {
     case 'addroute':
       draftBlock.route = Array.isArray(draftBlock.route) ? draftBlock.route : [];
       draftBlock.route.push([1, 0, draftBlock.route.length % 2, '']);
-      openDialog(renderBlockEditorModal(S, draftBlock, draftBlockIsNew));
+      openDialog(renderBlockEditorModal(S, draftBlock, draftBlockIsNew, blockProblemId));
       break;
     case 'delroute':
       draftBlock.route.splice(k, 1);
-      openDialog(renderBlockEditorModal(S, draftBlock, draftBlockIsNew));
+      openDialog(renderBlockEditorModal(S, draftBlock, draftBlockIsNew, blockProblemId));
       break;
     case 'saveblock': {
       const cleanId = (draftBlock.id || '').trim().toUpperCase();
@@ -942,6 +959,13 @@ function handleAction(cmd) {
         custom: !isBuiltIn,
         active: true,
       };
+      if (draftBlockIsNew && blockProblemId) {
+        const pr = S.problems.find(p => p.id === blockProblemId);
+        if (!pr) return toast('Problém už není v deníku. Zkontroluj jeho stav.');
+        pr.drills = [...new Set([...(pr.drills || []), cleanId])];
+        pr.updatedAt = nowStamp();
+      }
+      blockProblemId = '';
       S.blocks = S.blocks.filter(b => b.id !== cleanId);
       S.blocks.push(saved);
       persist(true);

@@ -47,7 +47,7 @@ export function renderBlockDetailModal(S, block, origin, step) {
   };
 }
 
-export function renderBlockEditorModal(S, draftBlock, isNew) {
+export function renderBlockEditorModal(S, draftBlock, isNew, problemId = '') {
   const planKeys = [...Object.keys(BASE_PLANS), 'VLASTNI'];
   const planLabels = [...Object.keys(BASE_PLANS).map(k => `${k} · ${BASE_PLANS[k]}`), 'VLASTNI · Vlastní cvičení'];
   const topicCodes = ['', ...S.topics.filter(t => t.active !== false).map(t => t.code)];
@@ -58,7 +58,7 @@ export function renderBlockEditorModal(S, draftBlock, isNew) {
 
   return {
     title: isNew ? 'Nové cvičení' : `Upravit cvičení · ${draftBlock.id}`,
-    body: `<div class="cols">
+    body: `${problemId ? hint('Po uložení se cvičení přiřadí k problému ' + esc(displayId(problemId)) + '.') : ''}<div class="cols">
         <label>ID bloku<input id="eb_id" value="${esc(draftBlock.id)}" ${isNew ? '' : 'readonly'} placeholder="Např. V-01"></label>
         <label>Plán / skupina<select id="eb_plan">${options(planKeys, draftBlock.plan, planLabels)}</select></label>
       </div>
@@ -304,7 +304,7 @@ export function renderTrainingDetailModal(S, trId) {
         btn(`editprob:${p.id}`, `<span class="grow"><strong>${esc(p.id)} · ${esc(p.finding)}</strong><span class="sm">Stav: ${esc(p.status)}</span></span>`, 'card itemrow')
       ).join('')}</div>` : ''}
       ${tr.notes ? `<div class="split break">${esc(tr.notes)}</div>` : ''}
-      <div class="split">${btn(`newprobfromtr:${tr.id}`, 'Založit problém z tohoto tréninku', 'mini', 'flag')}</div>`,
+      <div class="split chips">${btn(`newblockfromtr:${tr.id}`, 'Vytvořit cvičení', 'mini', 'racket')}${btn(`newprobfromtr:${tr.id}`, 'Založit problém z tohoto tréninku', 'mini', 'flag')}</div>`,
     foot: btn(`delete:${tr.id}`, 'Smazat', 'btn danger') + btn(`edit:${tr.id}`, 'Upravit', 'btn primary', 'edit'),
   };
 }
@@ -491,7 +491,7 @@ export function renderSettingsModal(S) {
         </div>
         <p class="meta">Vyčištění lokální kopie nemaže historii v Google Tabulce (při další synchronizaci se sloučí bez ztráty dat).</p>
       </div>
-      <div class="meta">SpinLab PWA · verze 2.5 · ChatGPT</div>`,
+      <div class="meta">SpinLab PWA · verze 2.5.1 · ChatGPT</div>`,
     foot: btn('close', 'Zavřít'),
   };
 }

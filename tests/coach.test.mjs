@@ -127,6 +127,7 @@ async function ui(t, initial = createEmptyState(), userAgent = "") {
   await import('../js/app.js?coach_scenario=' + encodeURIComponent(t.name));
   return {
     click: a => handlers.click({ target: { closest: () => ({ dataset: { a } }) } }),
+    input: (id, value) => handlers.input({ target: { id, value, dataset: {} } }),
     fill: (id, value) => { dom(id).value=value; },
     home: () => dom("root").innerHTML,
     read: () => JSON.parse(store.get('spinlab_v2_state')),
@@ -372,4 +373,33 @@ test('Dříve uložený návrh přežije otevření nové verze a čeká na schv
   assert.equal(u.read().sync.pendingReviews.length,1);
   assert.equal(u.read().ratings.find(x=>x.id==='H0015').grade,3);
   assert.doesNotMatch(u.modal(),/Gemini/);
+});
+
+test('Nové cvičení z problému se uloží až při potvrzení a přidá se k původním doporučením',async t=>{
+  const s=ready(), pr=s.problems[0], u=await ui(t,s);
+  u.click('newblockfromprob:'+pr.id);
+  assert.match(u.modal(),/přiřadí k problému/);
+  u.click('close');
+  assert.equal(u.read().blocks.length,s.blocks.length);
+  u.click('newblockfromprob:'+pr.id);
+  u.input('eb_name','Přesné umístění');
+  u.click('saveblock');
+  const saved=u.read(), b=saved.blocks.find(b=>b.name==='Přesné umístění');
+  assert.equal(b.topicCode,pr.topicCode);
+  assert.deepEqual(saved.problems.find(p=>p.id===pr.id).drills,[...pr.drills,b.id]);
+  assert.ok(saved.sync.dirty);
+  u.click('newprepfromprob:'+pr.id);
+  assert.match(u.modal(),/Přesné umístění/);
+});
+test('Cvičení z detailu tréninku je ve výběru a nemění historii',async t=>{
+  const s=ready(), tr=s.trainings[0], u=await ui(t,s);
+  u.click('log:'+tr.id);
+  assert.match(u.modal(),/Vytvořit cvičení/);
+  u.click('newblockfromtr:'+tr.id);
+  u.input('eb_name','Vyzkoušená kombinace');
+  u.click('saveblock');
+  const state=u.read(),b=state.blocks.find(b=>b.name==='Vyzkoušená kombinace');
+  assert.ok(b.active && b.custom && b.hint.includes(tr.date));
+  assert.equal(state.trainings.length,s.trainings.length);
+  assert.deepEqual(state.problems.map(p=>p.drills),s.problems.map(p=>p.drills));
 });

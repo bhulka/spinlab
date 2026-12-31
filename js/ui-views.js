@@ -140,6 +140,7 @@ export function problemCard(S, pr) {
     <div class="between wraprow">
       <div class="chips">
         ${btn(`addprobnote:${pr.id}`, 'Přidat vývoj', 'mini', 'plus')}
+        ${btn(`newblockfromprob:${pr.id}`, 'Vytvořit cvičení', 'mini', 'racket')}
         ${btn(`newprepfromprob:${pr.id}`, 'Naplánovat trénink', 'mini', 'calendar')}
       </div>
       <div class="chips">
@@ -255,13 +256,14 @@ export function renderHome(S, ui) {
           ${btn('issues', 'Otevřít životní cyklus problémů', 'link')}
         </div>` : ''}
         <div class="card pad stack sidebox">
-          <div class="row"><span class="tile soft">${icon('mic')}</span><div><h2>ChatGPT a deník</h2><span class="meta">${isSyncConfigured(S) ? (S.sync.lastSyncAt ? `Poslední synchronizace ${esc(S.sync.lastSyncAt)}` : 'Připraveno k synchronizaci') : 'Lokální režim (bez připojení)'}</span></div></div>
+          <div class="row"><span class="tile soft">${icon('mic')}</span><div><h2>ChatGPT a deník</h2><span class="meta">${S.sync.pilotLocalOnly ? 'Lokální pilot' : isSyncConfigured(S) ? (S.sync.lastSyncAt ? `Poslední synchronizace ${esc(S.sync.lastSyncAt)}` : 'Připraveno k synchronizaci') : 'Lokální režim (bez připojení)'}</span></div></div>
           <div class="stack smallspace">
             <p class="sm">V ChatGPT klepni na vlnky a řekni „Použij SpinLab a načti můj deník.“</p>
             ${S.sync.pilotLocalOnly || !isSyncConfigured(S)
               ? '<p class="meta">ChatGPT nevidí záznamy uložené jen v tomto zařízení.</p>'
               : S.sync.dirty ? '<p class="note amber">Máš neodeslané změny. Pro aktuální přehled nejprve synchronizuj deník.</p>'
               : '<p class="meta">Připojený doplněk čte výběr z tabulky s několikaminutovým zpožděním.</p>'}
+            ${S.sync.pendingReviews?.length ? '<p class="note amber">Návrhy čekají na kontrolu. Doplněk uvidí změny až po schválení a synchronizaci.</p>' : ''}
             ${chatGPTLink('primary')}
             ${isSyncConfigured(S) ? btn('sync', ui.syncing ? 'Synchronizuji…' : 'Synchronizovat s Diskem', 'btn full', 'sync', ui.syncing ? 'disabled' : '') : btn('settings', 'Připojit Google Tabulku', 'btn full', 'cloud')}
           </div>
